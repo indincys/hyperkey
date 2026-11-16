@@ -315,6 +315,14 @@ struct Config: Equatable {
     /// settings picker binds to and what gets written back, with the enum derived from it.
     var repeatPressRaw = RepeatPress.hide.rawValue
     var repeatPress: RepeatPress { RepeatPress(rawValue: repeatPressRaw) ?? .hide }
+    /// Whether holding Hyper presses a real ⌘⌃⌥⇧ for the keys it does not handle itself.
+    ///
+    /// On, Hyper+K reaches other applications as ⌘⌃⌥⇧K — that is what lets Raycast or a
+    /// window manager bind Hyper chords. Off, Hyper only ever acts on its own bindings and
+    /// every other key goes through untouched: no modifier is ever pressed on the user's
+    /// behalf, so no lost event can leave one latched system-wide. That second failure is
+    /// the one that makes the whole keyboard misbehave rather than just the hyper key.
+    var hyperSendsModifiers = true
     var clipboard = ClipboardSettings()
     var clipboardBindingsSeeded = false
     /// Named shortcut contexts. The active profile is materialized into `bindings` in
@@ -476,6 +484,7 @@ struct Config: Equatable {
             && lhs.tapThresholdMs == rhs.tapThresholdMs
             && lhs.tapActionHoldMs == rhs.tapActionHoldMs
             && lhs.repeatPressRaw == rhs.repeatPressRaw
+            && lhs.hyperSendsModifiers == rhs.hyperSendsModifiers
             && lhs.clipboard == rhs.clipboard
             && lhs.clipboardBindingsSeeded == rhs.clipboardBindingsSeeded
             && lhs.profiles == rhs.profiles
@@ -526,6 +535,7 @@ private struct ConfigFile: Codable {
     var tapThresholdMs: Int?
     var tapActionHoldMs: Int?
     var repeatPress: String?
+    var hyperSendsModifiers: Bool?
     /// Superseded by `repeatPress`; still read so configs written before the setting grew
     /// a third option keep behaving the way their owner set them up.
     var toggleHideIfFrontmost: Bool?
@@ -616,6 +626,7 @@ enum ConfigStore {
         } else if let legacy = file.toggleHideIfFrontmost {
             cfg.repeatPressRaw = (legacy ? RepeatPress.hide : .none).rawValue
         }
+        cfg.hyperSendsModifiers = file.hyperSendsModifiers ?? true
         cfg.clipboardBindingsSeeded = file.clipboardBindingsSeeded ?? false
 
         var clipboard = ClipboardSettings()
@@ -813,6 +824,7 @@ enum ConfigStore {
             "tapThresholdMs": config.tapThresholdMs,
             "tapActionHoldMs": config.tapActionHoldMs,
             "repeatPress": config.repeatPressRaw,
+            "hyperSendsModifiers": config.hyperSendsModifiers,
             "clipboard": clipboard,
             "clipboardBindingsSeeded": config.clipboardBindingsSeeded,
             "bindings": bindings,

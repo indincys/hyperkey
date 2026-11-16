@@ -100,7 +100,29 @@ final class AppLauncher {
 
     /// Peek state is main-thread-only, like `frontmostBundleID`.
     private var peekSessions: [UUID: PeekSession] = [:]
-    private var activePeekID: UUID?
+    private var activePeekID: UUID? {
+        didSet { tapMirror.mutate { $0.peekActive = activePeekID != nil } }
+    }
+
+    /// Copies of two main-thread facts that the event tap reads from its own thread.
+    ///
+    /// The tap moved off the main thread so that nothing here — an accessibility call to
+    /// a slow application, a launch — can hold up every keystroke on the machine. It
+    /// still needs to know whether a peek is on screen (the watchdog gives it a longer
+    /// leash) and which application is in front when ⌘C goes by. Both are written here,
+    /// on main, at the moment they change; the tap only ever reads the copy.
+    private struct TapMirror {
+        var peekActive = false
+        var frontmostSource: ClipboardCaptureSource?
+    }
+    private let tapMirror = Locked(TapMirror())
+
+    /// `isPeekActive`, readable from any thread.
+    var isPeekActiveSnapshot: Bool { tapMirror.current.peekActive }
+
+    /// The frontmost application as a clipboard source, readable from any thread. `nil`
+    /// until the first activation notification — the caller then asks on main.
+    var frontmostCaptureSourceSnapshot: ClipboardCaptureSource? { tapMirror.current.frontmostSource }
 
     /// Bumped by every switch the user asks for.
     ///
@@ -178,6 +200,8 @@ final class AppLauncher {
             currentFrontmostApplication = nil
         }
         frontmostBundleID = application?.bundleIdentifier
+        let source = currentFrontmostApplication.map(ClipboardCaptureSource.init(application:))
+        tapMirror.mutate { $0.frontmostSource = source }
     }
 
     func activate(_ target: LaunchTarget, repeatPress: RepeatPress) {

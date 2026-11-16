@@ -97,6 +97,7 @@ final class SettingsModel: ObservableObject {
 
     @Published var enabled = true
     @Published var repeatPressRaw = RepeatPress.hide.rawValue
+    @Published var hyperSendsModifiers = true
     @Published var debug = false
     @Published var tapActionRaw = "none"
     @Published var tapThresholdMs = 200
@@ -182,6 +183,7 @@ final class SettingsModel: ObservableObject {
 
         enabled = config.enabled
         repeatPressRaw = config.repeatPressRaw
+        hyperSendsModifiers = config.hyperSendsModifiers
         debug = config.debug
         tapActionRaw = config.tapActionRaw
         tapThresholdMs = config.tapThresholdMs
@@ -405,6 +407,7 @@ final class SettingsModel: ObservableObject {
         var config = delegate.currentConfig
         config.enabled = enabled
         config.repeatPressRaw = repeatPressRaw
+        config.hyperSendsModifiers = hyperSendsModifiers
         config.debug = debug
         config.tapActionRaw = tapActionRaw
         config.tapAction = TapAction(rawValue: tapActionRaw)

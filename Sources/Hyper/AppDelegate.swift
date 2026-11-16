@@ -426,6 +426,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         configError = nil
         let previous = HyperTap.shared.config
+        logEnabledChange(from: previous, to: config, source: "config file")
         if previous.activeProfileID != config.activeProfileID
             || previous.bindingNames.map({ [$0.key, $0.target] })
                 != config.bindingNames.map({ [$0.key, $0.target] })
@@ -458,6 +459,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return false
         }
         let previous = HyperTap.shared.config
+        logEnabledChange(from: previous, to: config, source: "settings")
         if previous.activeProfileID != config.activeProfileID
             || previous.bindingNames.map({ [$0.key, $0.target] })
                 != config.bindingNames.map({ [$0.key, $0.target] })
@@ -475,6 +477,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     var currentConfig: Config { HyperTap.shared.config }
+
+    /// Pausing is what a user reaches for when the keyboard misbehaves, so it is the
+    /// timestamp a post-mortem most needs — and at info level it was gone from the log
+    /// within minutes. Notice level is persisted.
+    private func logEnabledChange(from previous: Config, to config: Config, source: String) {
+        guard previous.enabled != config.enabled else { return }
+        log.notice("""
+            hyper \(config.enabled ? "enabled" : "paused", privacy: .public) \
+            via \(source, privacy: .public)
+            """)
+    }
 
     // MARK: - Menu bar
 

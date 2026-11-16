@@ -118,6 +118,21 @@ final class ConfigTests: XCTestCase {
         XCTAssertEqual(id, "@nonesuch")
     }
 
+    // MARK: - hyperSendsModifiers
+
+    /// Existing configs predate the switch; they keep sending ⌘⌃⌥⇧ as they always did.
+    func testHyperSendsModifiersDefaultsToOnWhenAbsent() throws {
+        try write(#"{"repeatPress": "hide"}"#)
+        XCTAssertTrue(try XCTUnwrap(ConfigStore.load()).hyperSendsModifiers)
+    }
+
+    func testHyperSendsModifiersOffSurvivesASaveAndReload() throws {
+        var config = try XCTUnwrap(ConfigStore.load())
+        config.hyperSendsModifiers = false
+        XCTAssertTrue(ConfigStore.save(config))
+        XCTAssertFalse(try XCTUnwrap(ConfigStore.load()).hyperSendsModifiers)
+    }
+
     // MARK: - repeatPress
 
     func testLegacyToggleHideIfFrontmostMapsOntoRepeatPress() throws {

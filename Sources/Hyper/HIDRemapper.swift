@@ -50,28 +50,21 @@ enum HIDRemapper {
     private static let shuttingDown = OSAllocatedUnfairLock(initialState: false)
     private static var isShuttingDown: Bool { shuttingDown.withLock { $0 } }
 
+    /// Whether Caps Lock is, as far as we last verified, remapped by us right now.
+    ///
+    /// Read from the event tap's queue by `HyperTap`, which only lets the keyboard's own
+    /// Caps Lock reports start a hold while this is true: before the first apply and after
+    /// restore, Caps Lock is a real Caps Lock, and a hold started from it would land ⌘⌃⌥⇧
+    /// on top of a caps-lock toggle. Behind a lock for the same reason as `shuttingDown`.
+    private static let mappingActive = OSAllocatedUnfairLock(initialState: false)
+    static var isMappingActive: Bool { mappingActive.withLock { $0 } }
+
     /// A copy of the baseline that anything may read, published by `captureBaseline`.
     ///
     /// `nil` means no baseline was ever captured — the state in which writing the list
     /// would be destructive. This exists purely so `restore()`'s timeout path has
     /// something to write that it does not have to read off `queue` from another thread.
     private static let publishedBaseline = OSAllocatedUnfairLock<[Mapping]?>(initialState: nil)
-
-    /// Raw keyboard elements used to answer whether the physical Hyper key is still
-    /// held. `CGEventSource.keyState` cannot answer this after a `UserKeyMapping`:
-    /// on real hardware it reports remapped F19 as up roughly 400ms into a perfectly
-    /// valid hold, even though the F19 key-up event has not happened yet. Polling the
-    /// device elements stays below that mapping and therefore sees Caps Lock itself.
-    /// Main-thread-only; the event tap and device notifications both live there.
-    private static var physicalStateManager: IOHIDManager?
-    private static var physicalTriggerElements: [(IOHIDDevice, IOHIDElement)]?
-    /// When discovery last ran. An empty result is never cached — a keyboard that has
-    /// not finished enumerating yet would otherwise pin "raw HID unavailable" for the
-    /// rest of the session, and the hold watchdog would fall back to its 10s guess on
-    /// every hold forever after. Rediscovery is rate-limited instead, because the
-    /// watchdog asks this several times a second while the key is held.
-    private static var lastElementDiscovery: CFAbsoluteTime = 0
-    private static let elementDiscoveryInterval: CFAbsoluteTime = 1
 
     /// Mappings that existed before we touched anything. Captured once, restored on exit.
     private static var foreignMappings: [Mapping] = []
@@ -102,6 +95,7 @@ enum HIDRemapper {
             return false
         }
         let ok = isApplied()
+        mappingActive.withLock { $0 = ok }
         log.info("caps lock -> \(keyName(currentDestination), privacy: .public) mapping applied: \(ok, privacy: .public)")
         if ok { clearCapsLockLatch() }
         return ok
@@ -161,6 +155,7 @@ enum HIDRemapper {
         // Before anything is queued: a reapply already waiting in line has to find the
         // door shut, not shut it behind them.
         shuttingDown.withLock { $0 = true }
+        mappingActive.withLock { $0 = false }
         // Read once, here, from the lock-protected copy. The timeout path below runs on
         // this thread while `queue` may still be live, and `foreignMappings` belongs to
         // `queue` — so it is never touched from here.
@@ -277,9 +272,6 @@ enum HIDRemapper {
     /// Reapply when a keyboard is plugged in or the machine wakes. Debounced, because
     /// a single device attachment fires several matching notifications.
     static func scheduleReapply(delay: TimeInterval = 0.5) {
-        // The element cache belongs to the main thread; the mapping work belongs to
-        // `queue`. A device coming or going invalidates both.
-        DispatchQueue.main.async { physicalTriggerElements = nil }
         queue.async {
             guard !isShuttingDown else { return }
             reapplyWorkItem?.cancel()
@@ -287,77 +279,6 @@ enum HIDRemapper {
             reapplyWorkItem = item
             queue.asyncAfter(deadline: .now() + delay, execute: item)
         }
-    }
-
-    // MARK: - Physical key state
-
-    /// `true`/`false` when at least one keyboard exposes a readable Caps Lock or F19
-    /// element; `nil` when raw HID state is unavailable and the caller must use its
-    /// bounded safety fallback instead of pretending the key is up.
-    static var isPhysicalTriggerDown: Bool? {
-        dispatchPrecondition(condition: .onQueue(.main))
-        var elements = physicalTriggerElements
-        if elements == nil {
-            let now = CFAbsoluteTimeGetCurrent()
-            guard now - lastElementDiscovery >= elementDiscoveryInterval else { return nil }
-            lastElementDiscovery = now
-            let discovered = discoverPhysicalTriggerElements()
-            if discovered.isEmpty {
-                log.error("no readable caps lock / F19 HID element; retrying in \(elementDiscoveryInterval)s")
-            } else {
-                physicalTriggerElements = discovered
-            }
-            elements = discovered
-        }
-
-        var readAny = false
-        for (device, element) in elements ?? [] {
-            guard let value = integerValue(device: device, element: element) else { continue }
-            readAny = true
-            if value != 0 { return true }
-        }
-        return readAny ? false : nil
-    }
-
-    private static func discoverPhysicalTriggerElements() -> [(IOHIDDevice, IOHIDElement)] {
-        let manager: IOHIDManager
-        if let existing = physicalStateManager {
-            manager = existing
-        } else {
-            manager = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(kIOHIDOptionsTypeNone))
-            IOHIDManagerSetDeviceMatching(manager, [
-                kIOHIDDeviceUsagePageKey as String: 1,  // Generic Desktop
-                kIOHIDDeviceUsageKey as String: 6,      // Keyboard
-            ] as CFDictionary)
-            guard IOHIDManagerOpen(manager, IOOptionBits(kIOHIDOptionsTypeNone)) == kIOReturnSuccess
-            else {
-                log.error("cannot open raw HID keyboard state")
-                return []
-            }
-            physicalStateManager = manager
-        }
-
-        let devices = (IOHIDManagerCopyDevices(manager) as? Set<IOHIDDevice>) ?? []
-        return devices.flatMap { device in
-            let elements = IOHIDDeviceCopyMatchingElements(
-                device,
-                [kIOHIDElementUsagePageKey as String: 7] as CFDictionary, // Keyboard/Keypad
-                IOOptionBits(kIOHIDOptionsTypeNone)
-            ) as? [IOHIDElement] ?? []
-            return elements.compactMap { element in
-                // 0x39 is the physical Caps Lock usage before hidutil remaps it. 0x6e
-                // covers a genuine F19 key should a keyboard actually have one.
-                let usage = IOHIDElementGetUsage(element)
-                return usage == 0x39 || usage == 0x6e ? (device, element) : nil
-            }
-        }
-    }
-
-    private static func integerValue(device: IOHIDDevice, element: IOHIDElement) -> CFIndex? {
-        let pointer = UnsafeMutablePointer<Unmanaged<IOHIDValue>>.allocate(capacity: 1)
-        defer { pointer.deallocate() }
-        guard IOHIDDeviceGetValue(device, element, pointer) == kIOReturnSuccess else { return nil }
-        return IOHIDValueGetIntegerValue(pointer.pointee.takeUnretainedValue())
     }
 
     // MARK: - Device attachment
@@ -378,11 +299,9 @@ enum HIDRemapper {
             if sawDevice { HIDRemapper.scheduleReapply() }
         }
 
-        // Detachment matters as much as attachment: unplugging the keyboard whose
-        // elements are cached leaves `physicalTriggerElements` pointing at a device that
-        // answers nothing, and the hold watchdog reads that as "state unavailable" for
-        // every hold thereafter. `scheduleReapply` clears the cache as well as re-writing
-        // the mapping, so both notifications route through it.
+        // Detachment is watched too: a keyboard reattaching after a drop-out may come
+        // back without the mapping, and both notifications route through the same
+        // debounced reapply. (Physical key state is `PhysicalTriggerMonitor`'s concern.)
         armNotification(port, kIOFirstMatchNotification, callback, &matchIterator)
         armNotification(port, kIOTerminatedNotification, callback, &terminateIterator)
         log.info("watching for HID device attachment and removal")

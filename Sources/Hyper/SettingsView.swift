@@ -1323,6 +1323,17 @@ private struct GeneralTab: View {
             }
 
             Section {
+                Toggle("Hyper 组合键传给其他 App（⌘⌃⌥⇧）", isOn: bind(\.hyperSendsModifiers))
+            } footer: {
+                Text("""
+                打开：按住 Caps Lock 再按一个没在 Hyper 里绑定的键，会以 ⌘⌃⌥⇧+该键 的形式发给其他 App，Raycast、窗口管理工具等可以用它做快捷键。
+
+                关闭：Hyper 只处理自己绑定的键，其余按键原样放行，系统里永远不会出现由 Hyper 按下的修饰键——即使某个按键事件丢失，也不会让整台电脑的 ⌘、⌃、⌥、⇧ 卡住。如果你不在别的 App 里用 Hyper 组合键，建议关闭。
+                """)
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+
+            Section {
                 Picker("单击 Caps Lock", selection: Binding(
                     get: { tapActionSelection },
                     set: { newValue in

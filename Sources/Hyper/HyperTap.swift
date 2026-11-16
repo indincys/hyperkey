@@ -1,3 +1,4 @@
+import Carbon.HIToolbox
 import Cocoa
 import os
 
@@ -8,17 +9,44 @@ import os
 ///
 ///   * Keys listed in the config are swallowed and turned into a launch. The
 ///     downstream application never sees them, so nothing else can react.
-///   * Every other key passes through with ⌘⌃⌥⇧ merged into its flags, and the
-///     modifiers are additionally posted as real `flagsChanged` events. That is what
-///     makes Hyper+K work in other applications, not just in this one.
+///   * Every other key passes through — with ⌘⌃⌥⇧ merged into its flags and the
+///     modifiers additionally posted as real `flagsChanged` events, when
+///     `Config.hyperSendsModifiers` is on. That is what makes Hyper+K work in other
+///     applications, not just in this one. With it off, those keys pass untouched.
+///
+/// ## Where the truth comes from
+///
+/// Whether Caps Lock is held is decided by the keyboard's own reports
+/// (`PhysicalTriggerMonitor`), not by the F19 events. The event stream this tap sees is
+/// filtered — secure input hides key events from it, another HID-level tap sits in front
+/// of it, the system switches it off when it is slow — and a single lost F19 key-up used
+/// to leave Hyper holding ⌘⌃⌥⇧ over every keystroke that followed. The hardware's reports
+/// are independent of all of that. The F19 events still arrive, late, and are matched to
+/// the presses they echo (`TriggerEchoLedger`). Until the hardware has proved it sees
+/// the trigger (`HardwareTriggerTrust`), and for triggers it cannot see, holds run on the
+/// event stream with the older safety nets.
+///
+/// ## Threading
+///
+/// Every piece of state lives on `queue`, and the tap's run loop source is on a thread of
+/// its own. The tap is synchronous for the *whole machine*: until its callback returns, no
+/// key reaches any application. It used to share the main thread with the settings
+/// window, the clipboard panel and the launcher's accessibility calls, so any of them
+/// being slow was felt as the entire keyboard stalling. Nothing on `queue` waits for the
+/// main thread; everything that needs main hops there asynchronously.
 ///
 /// The dangerous failure mode is a stuck modifier: if the trigger key-up is ever missed,
 /// four modifiers stay latched and the machine becomes unusable. Every exit path —
-/// tap timeout, disable, sleep, quit — funnels through `releaseHyper`/`resetState`.
+/// hardware release, tap timeout, disable, sleep, quit — funnels through
+/// `releaseHyper`/`resetStateOnQueue`.
 final class HyperTap {
     static let shared = HyperTap()
 
     private let log = Logger(subsystem: Hyper.subsystem, category: "tap")
+
+    /// The one serial context every bit of hyper state is confined to. The tap callback,
+    /// the hardware monitor's callbacks and every timer below all run here.
+    let queue = DispatchQueue(label: "\(Hyper.subsystem).tap", qos: .userInteractive)
 
     /// Tags events we post ourselves so the tap ignores them instead of recursing.
     /// Shared with the clipboard paster, which synthesizes ⌘V and ⌘C.
@@ -26,6 +54,7 @@ final class HyperTap {
     private let hyperMask: CGEventFlags = [.maskCommand, .maskControl, .maskAlternate, .maskShift]
     /// Real keyboard events always carry this bit; synthesized ones should too.
     private let nonCoalesced = CGEventFlags(rawValue: 0x100)
+    private let ownPID = Int64(getpid())
 
     /// The order the four modifiers are pressed in — and, reversed, released in.
     ///
@@ -45,35 +74,73 @@ final class HyperTap {
     /// macOS reads a lone Option press, which is why it draws that straw.
     private let modifierOrder: [CGKeyCode] = [Keys.option, Keys.control, Keys.shift, Keys.command]
 
-    private var tap: CFMachPort?
-    private var runLoopSource: CFRunLoopSource?
+    // MARK: Tap plumbing — managed from the main thread
+
+    /// The live tap port, readable from any thread (`isHealthy` is asked on main, the
+    /// re-enable happens in the callback).
+    private let tapPort = Locked<CFMachPort?>(nil)
+    private var tapThread: TapThread?
     private let eventSource = CGEventSource(stateID: .hidSystemState)
 
     /// Is the tap there *and* still enabled?
     ///
     /// This is deliberately the only state anything outside this file can ask about.
-    /// The obvious weaker question — does a tap object exist — has a tempting name and
-    /// the wrong answer: a tap disabled by the system is still an object, and every
-    /// caller that branched on it concluded "running fine" about a tap delivering
-    /// nothing. There is no second property to reach for by mistake.
+    /// A tap disabled by the system is still an object, and every caller that branched
+    /// on "does a tap exist" concluded "running fine" about a tap delivering nothing.
     ///
     /// macOS disables a tap whose callback overran, and the disable notification can be
-    /// missed (the callback is not invoked once the port is dead, and a disable that
-    /// arrives while the app is busy is simply gone). A tap that exists but is disabled
-    /// looks perfectly healthy to `isRunning` and delivers nothing at all — which is the
+    /// missed. A tap that exists but is disabled delivers nothing at all — which is the
     /// "Hyper silently stopped working" report.
     var isHealthy: Bool {
-        guard let tap else { return false }
+        guard let tap = tapPort.current else { return false }
         return CGEvent.tapIsEnabled(tap: tap)
     }
 
     /// Bounded backoff for rebuilding a tap that refuses to re-enable in place.
+    /// Main-thread-only, like `start`/`stop`.
     private var tapRecoveryAttempts = 0
     private let tapRecoveryDelays: [TimeInterval] = [0.2, 0.5, 1.0]
     private var tapRebuildScheduled = false
 
-    // Live state, only touched on the main run loop (where the tap callback fires).
+    // MARK: Configuration
+
+    /// Written by the settings UI on main, read by the tap on `queue`. The app also uses
+    /// this as its current configuration, so reads from main must stay synchronous.
+    private let configStore = Locked(Config())
+    var config: Config {
+        get { configStore.current }
+        set { configStore.set(newValue) }
+    }
+
+    // MARK: Hardware truth — queue-confined
+
+    private lazy var monitor: PhysicalTriggerMonitor = {
+        let monitor = PhysicalTriggerMonitor(queue: queue)
+        monitor.onChange = { [weak self] down in self?.physicalTriggerChanged(down: down) }
+        return monitor
+    }()
+    private var echoes = TriggerEchoLedger()
+    private var trust = HardwareTriggerTrust()
+    /// The source PID hardware events carry. 0 is what macOS uses; re-learnt from a
+    /// trigger event the hardware vouched for — see `SyntheticInputPolicy.isForeign`.
+    private var hardwarePID: Int64 = 0
+
+    // MARK: Hold state — queue-confined
+
+    private enum HoldSource {
+        /// Started by the keyboard's own report of Caps Lock going down.
+        case hardware
+        /// Started by an F19 event: the hardware has not earned trust yet, or this
+        /// trigger came from something the hardware cannot see.
+        case event
+    }
+
     private var hyperDown = false
+    private var holdSource = HoldSource.event
+    /// Whether the hardware saw this hold's press, so that its report of the release is
+    /// what ends it. True for every hardware hold, and for an event hold whose echo the
+    /// hardware had reported first.
+    private var holdEndsOnHardwareRelease = false
     /// Whether ⌘⌃⌥⇧ have actually been pressed for the current hold — see
     /// `armModifierInjection`. A short tap never gets this far.
     private var modifiersInjected = false
@@ -83,42 +150,48 @@ final class HyperTap {
     /// Ordinary keys currently held, and when each went down. Kept so that a key which
     /// beat the hyper key to the wire can still be recognised — see `adoptRacingChord`.
     private var heldKeys: [CGKeyCode: CFAbsoluteTime] = [:]
+    /// The current hold was adopted ahead of its trigger key-down, which has not arrived
+    /// yet. See `HyperHoldWatchdogPolicy.pendingTriggerGrace`.
+    private var awaitingTriggerEvent = false
+    /// `CGEventSource.keyState(F19)` has been caught reporting a key nobody is holding.
+    /// Deliberately not cleared by `resetState`: the stale reading lives in the window
+    /// server, not here, and outlasts anything we reset.
+    private var eventStateDistrusted = false
+    /// Early adoption is off until the trigger key is next seen for real. Set by every
+    /// abnormal end of a hold — see `HyperHoldWatchdogPolicy.shouldAdoptPendingHold`.
+    private var adoptionSuspended = false
+    /// Whether secure event input was already on when the current hold began. See
+    /// `HyperHoldWatchdogPolicy.secureInputInterrupted`.
+    private var secureInputAtPress = false
     private var holdWatchdog: DispatchWorkItem?
     private var injectWorkItem: DispatchWorkItem?
     private var afterRelease: [() -> Void] = []
-
-    var config = Config()
 
     /// What the user is physically holding, as flags — the base every synthesized
     /// sequence is built on top of.
     ///
     /// Copied from each real event's own flags rather than inferred by flipping the
-    /// previous state. Flipping looks safe (a modifier only emits `flagsChanged` on a
-    /// real transition) but it has no way back from one missed event, and events *are*
-    /// missed: the tap gets disabled and re-enabled under load, `resetState` clears this
-    /// while keys are still physically down, secure input swallows whole sequences. A
-    /// single miss inverts that modifier permanently, and one stuck "down" here is
-    /// silently unioned into everything we post from then on — the sequence goes out
-    /// claiming a key is held that is not, and stays wrong until the user happens to
-    /// press that modifier again.
-    ///
-    /// The flags on a real event are the system's own answer to the same question, so
-    /// every event re-syncs us and nothing can accumulate. Storing flags rather than
-    /// key codes matters too: left and right share one flag bit, so a key-code set has
-    /// no honest answer for "right Shift released while left Shift is still down".
+    /// previous state: events *are* missed, and a single miss would invert a modifier
+    /// permanently and union it into everything we post. The flags on a real event are
+    /// the system's own answer to the same question, so every event re-syncs us. Storing
+    /// flags rather than key codes matters too: left and right share one flag bit.
     private var realFlags: CGEventFlags = []
 
-    // MARK: - Lifecycle
+    // MARK: - Lifecycle (main thread)
 
     @discardableResult
     func start() -> Bool {
-        if tap != nil {
+        dispatchPrecondition(condition: .onQueue(.main))
+        if tapPort.current != nil {
             if isHealthy { return true }
             // Re-enabling in place has already been tried by the time anything calls
             // start() again; a tap that is still disabled has to be thrown away.
             log.warning("existing event tap is disabled; rebuilding it")
             stop()
         }
+
+        // Listening to the keyboards is independent of the tap and outlives rebuilds.
+        queue.sync { monitor.start() }
 
         let mask = (1 << CGEventType.keyDown.rawValue)
             | (1 << CGEventType.keyUp.rawValue)
@@ -131,9 +204,8 @@ final class HyperTap {
             eventsOfInterest: CGEventMask(mask),
             callback: { _, type, event, refcon in
                 guard let refcon else { return Unmanaged.passUnretained(event) }
-                return Unmanaged<HyperTap>.fromOpaque(refcon)
-                    .takeUnretainedValue()
-                    .handle(type: type, event: event)
+                let tap = Unmanaged<HyperTap>.fromOpaque(refcon).takeUnretainedValue()
+                return tap.queue.sync { tap.handle(type: type, event: event) }
             },
             userInfo: Unmanaged.passUnretained(self).toOpaque()
         ) else {
@@ -141,24 +213,24 @@ final class HyperTap {
             return false
         }
 
-        self.tap = tap
-        let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
-        runLoopSource = source
-        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+        tapPort.set(tap)
+        let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)!
+        let thread = TapThread(source: source)
+        thread.startAndWait()
+        tapThread = thread
         CGEvent.tapEnable(tap: tap, enable: true)
         tapRecoveryAttempts = 0
-        log.info("event tap started, enabled=\(CGEvent.tapIsEnabled(tap: tap))")
+        log.info("event tap started on its own thread, enabled=\(CGEvent.tapIsEnabled(tap: tap))")
         return true
     }
 
     /// Rebuilds the tap after a re-enable that did not take, with a bounded backoff.
     ///
-    /// Rebuilding is deliberately not attempted from inside the tap callback: tearing
-    /// down the mach port the callback is running on is a good way to crash, and the
-    /// callback is on a deadline anyway. It is also bounded — a tap that cannot be
-    /// re-enabled three times running is a permission or system problem, and hammering
-    /// `tapCreate` forever would just burn CPU while the menu already says it is down.
+    /// Never from inside the tap callback: tearing down the mach port the callback is
+    /// running on is a good way to crash. Bounded, because a tap that cannot be re-enabled
+    /// three times running is a permission or system problem.
     private func scheduleTapRebuild() {
+        dispatchPrecondition(condition: .onQueue(.main))
         guard !tapRebuildScheduled else { return }
         guard tapRecoveryAttempts < tapRecoveryDelays.count else {
             log.error("""
@@ -179,7 +251,6 @@ final class HyperTap {
             self.stop()
             _ = self.start()
             if self.isHealthy {
-                // start() already zeroed the counter; say so where the log stream shows it.
                 self.log.info("event tap rebuilt successfully on attempt \(attempt)")
             } else {
                 self.tapRecoveryAttempts = attempt
@@ -189,34 +260,40 @@ final class HyperTap {
     }
 
     func stop() {
-        // Synchronously: `stop()` is what `applicationWillTerminate` calls, and a peek
-        // teardown left on the main queue there is never dequeued — the process exits
-        // first, leaving the peeked application in front and the user's previous one
-        // buried. Every other caller is on the main thread anyway.
+        dispatchPrecondition(condition: .onQueue(.main))
+        // Synchronously, peek teardown included: `stop()` is what `applicationWillTerminate`
+        // calls, and anything left queued there is never run — the process exits first,
+        // leaving modifiers latched or the peeked application in front.
         resetState(synchronously: true)
-        if let tap {
+        if let tap = tapPort.current {
             CGEvent.tapEnable(tap: tap, enable: false)
             CFMachPortInvalidate(tap)
         }
-        if let runLoopSource {
-            CFRunLoopRemoveSource(CFRunLoopGetMain(), runLoopSource, .commonModes)
-        }
-        tap = nil
-        runLoopSource = nil
+        tapThread?.stopRunLoop()
+        tapThread = nil
+        tapPort.set(nil)
         log.info("event tap stopped")
     }
 
-    /// Drops any latched hyper modifiers. Safe to call at any time.
+    /// Drops any latched hyper modifiers. Safe to call at any time, from main.
     ///
-    /// `synchronously` controls only the peek teardown: normally it is hopped off the
-    /// event-tap callback (see `dispatch`), but on the way out there is no later to hop
-    /// to.
+    /// `synchronously` controls only the peek teardown: normally it is a hop to main
+    /// later, but on the way out there is no later to hop to.
     func resetState(synchronously: Bool = false) {
+        dispatchPrecondition(condition: .onQueue(.main))
+        queue.sync { resetStateOnQueue(peekTeardown: !synchronously) }
+        if synchronously { AppLauncher.shared.endActivePeek() }
+    }
+
+    private func resetStateOnQueue(peekTeardown: Bool) {
+        dispatchPrecondition(condition: .onQueue(queue))
         holdWatchdog?.cancel()
         holdWatchdog = nil
         injectWorkItem?.cancel()
         injectWorkItem = nil
         hyperDown = false
+        awaitingTriggerEvent = false
+        holdEndsOnHardwareRelease = false
         if modifiersInjected {
             modifiersInjected = false
             // State is already suspect here, so clear outright rather than trying to
@@ -227,11 +304,12 @@ final class HyperTap {
         swallowedKeys.removeAll()
         heldKeys.removeAll()
         usedDuringHold = false
-        // Off the callback like every other launcher call — see `dispatch`. Keeping all
-        // three peek entry points on the same main-queue hop also preserves their order.
-        if synchronously {
-            AppLauncher.shared.endActivePeek()
-        } else {
+        // Echoes in flight are deliberately kept: a press this reset forgot is still
+        // marked handled, so its late F19 does not open a new hold — and clearing them
+        // would count those echoes as presses the hardware missed.
+        monitor.resyncFromPoll()
+        finishTapActionInFlight()
+        if peekTeardown {
             DispatchQueue.main.async { AppLauncher.shared.endActivePeek() }
         }
         // Anything queued behind the hyper release still has to run: the modifiers are
@@ -242,9 +320,7 @@ final class HyperTap {
     // MARK: - Event handling
 
     /// Every field of a `flagsChanged` event that a downstream matcher could possibly be
-    /// reading. Used to diff a real hardware chord against the one we synthesize: rather
-    /// than guessing which field some other application keys off, the goal is that there
-    /// be no difference left to key off.
+    /// reading. Used to diff a real hardware chord against the one we synthesize.
     private func dump(_ event: CGEvent, key: CGKeyCode, synthetic: Bool) -> String {
         let fields: [(String, CGEventField)] = [
             ("kbdType", .keyboardEventKeyboardType),
@@ -278,18 +354,11 @@ final class HyperTap {
 
     /// The routing rule, pulled out of `handle` so it can be tested without a live tap.
     ///
-    /// The order of the three questions is the point:
-    ///
-    ///   * **Synthetic first.** Our own posted events must never be reprocessed, whatever
-    ///     else is true — that is how a modifier sequence would feed itself.
-    ///   * **Trigger before `enabled`.** Pausing Hyper used to let the trigger key through
-    ///     untouched, which is not "off": Caps Lock is still remapped at the HID layer
-    ///     while paused (the mapping is only removed on quit), so every press went
-    ///     downstream as a bare F19. Anything with an F19 shortcut — a recorder, an input
-    ///     method — fired on it, and the user, who had just paused Hyper precisely to stop
-    ///     Hyper interfering, got a different interference instead. Paused means the key
-    ///     does nothing: swallowed, no modifiers injected, no tap action.
-    ///   * **Everything else passes through while paused**, exactly as before.
+    ///   * **Synthetic first.** Our own posted events must never be reprocessed.
+    ///   * **Trigger before `enabled`.** Caps Lock stays remapped to F19 while paused, so
+    ///     letting it through would deliver a bare F19 to whatever is in front. Paused
+    ///     means the key does nothing: swallowed, no modifiers, no tap action.
+    ///   * **Everything else passes through while paused.**
     static func routeDecision(
         type: CGEventType, key: CGKeyCode, enabled: Bool, isSynthetic: Bool
     ) -> Route {
@@ -303,53 +372,46 @@ final class HyperTap {
     }
 
     /// Whether swallowing a paused trigger event must first unwind a hold that is
-    /// already in progress.
-    ///
-    /// Pausing is a menu click, and it lands wherever the user's hands happen to be —
-    /// including mid-hold, with ⌘⌃⌥⇧ latched. `AppDelegate` resets the tap state when the
-    /// toggle flips, but the key is still physically down, and its key-up then arrives at
-    /// a paused tap. Swallowing that key-up without unwinding leaves `hyperDown` true with
-    /// no event left that can clear it: only the watchdog's unknown-state fallback
-    /// eventually does, up to ten seconds later, and every keystroke in between is read as
-    /// part of a chord. So the release runs first and the event is still eaten.
-    ///
-    /// `allowTapAction` is false on that path — the user asked for Hyper to stop doing
-    /// things, and firing a tap action on the way out is exactly a thing.
+    /// already in progress — pausing lands wherever the user's hands are, and a key-up
+    /// swallowed without unwinding would leave nothing that can clear the hold.
     static func pausedTriggerNeedsRelease(type: CGEventType, hyperDown: Bool) -> Bool {
         type == .keyUp && hyperDown
     }
 
     private func handle(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
+        dispatchPrecondition(condition: .onQueue(queue))
+
         // The system disables a tap whose callback took too long, or on certain user
         // input. Not re-enabling here is the single most common reason tools like this
         // "randomly stop working".
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
             log.warning("tap disabled (\(type == .tapDisabledByTimeout ? "timeout" : "user input")); re-enabling")
-            resetState()
-            // Re-enabling can itself fail — the port may already be gone. Read the state
-            // back rather than trusting the call, because the difference between the two
-            // is a keyboard that silently stops responding to Hyper.
-            if let tap {
+            resetStateOnQueue(peekTeardown: true)
+            // Read the state back rather than trusting the call: the difference is a
+            // keyboard that silently stops responding to Hyper.
+            if let tap = tapPort.current {
                 CGEvent.tapEnable(tap: tap, enable: true)
                 if CGEvent.tapIsEnabled(tap: tap) {
-                    tapRecoveryAttempts = 0
+                    DispatchQueue.main.async { self.tapRecoveryAttempts = 0 }
                     log.info("tap re-enabled in place")
-                } else {
-                    scheduleTapRebuild()
+                    return nil
                 }
-            } else {
-                scheduleTapRebuild()
             }
+            DispatchQueue.main.async { self.scheduleTapRebuild() }
             return nil
         }
 
+        let config = self.config
         let key = CGKeyCode(event.getIntegerValueField(.keyboardEventKeycode))
         let synthetic = event.getIntegerValueField(.eventSourceUserData) == magic
+        let sourcePID = event.getIntegerValueField(.eventSourceUnixProcessID)
+        let foreign = !synthetic && SyntheticInputPolicy.isForeign(
+            sourcePID: sourcePID, ownPID: ownPID, hardwarePID: hardwarePID
+        )
 
         // Traced at info level on purpose, even though this is the debug switch: os_log's
         // debug level is memory-only, so it is already gone by the time anyone reads the
-        // log for a bug that just happened. Our own synthesized events are traced too —
-        // "what actually went out on the wire" is exactly the question this answers.
+        // log for a bug that just happened.
         if config.debug {
             if type == .flagsChanged {
                 log.info("\(self.dump(event, key: key, synthetic: synthetic), privacy: .public)")
@@ -357,7 +419,8 @@ final class HyperTap {
                 log.info("""
                     saw \(String(describing: type), privacy: .public) keycode=\(key) \
                     flags=\(String(event.flags.rawValue, radix: 16), privacy: .public) \
-                    synthetic=\(synthetic) hyperDown=\(self.hyperDown)
+                    synthetic=\(synthetic) foreign=\(foreign) srcPID=\(sourcePID) \
+                    hyperDown=\(self.hyperDown)
                     """)
             }
         }
@@ -372,10 +435,28 @@ final class HyperTap {
                 log.info("paused mid-hold; unwinding the hold before swallowing the key-up")
                 releaseHyper(allowTapAction: false)
             }
+            // Keep the echo ledger honest while paused, so the first press after
+            // resuming is not mistaken for the echo of one made while paused.
+            let now = CFAbsoluteTimeGetCurrent()
+            if type == .keyUp {
+                _ = echoes.consumeUp(at: now)
+            } else if event.getIntegerValueField(.keyboardEventAutorepeat) == 0 {
+                _ = echoes.consumeDown(at: now)
+            }
             log.info("paused: swallowed the hyper trigger \(type == .keyDown ? "down" : "up", privacy: .public)")
             return nil
         case .trigger(let down):
-            if down { pressHyper() } else { releaseHyper(allowTapAction: true) }
+            // A real trigger event: whatever made early adoption untrustworthy, the key
+            // is demonstrably being pressed and released through the tap again.
+            if adoptionSuspended {
+                adoptionSuspended = false
+                log.info("hyper key seen again; early chord adoption re-enabled")
+            }
+            if down {
+                triggerKeyDownEvent(event, sourcePID: sourcePID)
+            } else {
+                triggerKeyUpEvent()
+            }
             return nil
         case .process:
             break
@@ -383,60 +464,93 @@ final class HyperTap {
 
         switch type {
         case .flagsChanged:
-            if let mask = Keys.modifierFlags[key] {
+            // Another program's modifier events say nothing about what the user is
+            // holding; letting them in could leave one in the base of our release.
+            if !foreign, let mask = Keys.modifierFlags[key] {
                 if modifiersInjected {
                     // Our own four are in these flags as well, so the event cannot say
                     // what the user is really holding; toggle this one bit and wait.
-                    // Wrong at worst for the rest of a hold — the first real modifier
-                    // event after it re-syncs from the flags below.
                     realFlags.formSymmetricDifference(mask)
                 } else {
                     realFlags = event.flags.intersection(hyperMask)
                 }
             }
-            if modifiersInjected {
+            if modifiersInjected, !(foreign && !foreignJoinsHold()) {
                 event.flags = event.flags.union(hyperMask)
             }
             return Unmanaged.passUnretained(event)
 
         case .keyDown, .keyUp:
-            // Ask the hardware, not the queue: the hyper key may be physically down
-            // already even though its own event has not reached us yet. See
-            // `adoptPendingHold` — this is the single most important line in the file
-            // for how Caps Lock chords actually behave.
-            if type == .keyDown, !hyperDown, triggerIsPhysicallyDown {
+            let isAutorepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
+
+            // Before this keystroke is read as part of a chord, make sure there still is
+            // one. A hold whose trigger key-up was lost would otherwise turn it — and
+            // every keystroke after it — into ⌘⌃⌥⇧+key. Once ended, the key falls through
+            // below as the ordinary keystroke it is.
+            if type == .keyDown, hyperDown, let reason = staleHoldReason() {
+                let wereInjected = modifiersInjected
+                endStaleHold(reason: reason)
+                // The releases just posted cannot reach back into this event: it was
+                // stamped while our four were still down. Leave it only what the user is
+                // really holding, or the first "rescued" key still lands as a chord.
+                if wereInjected {
+                    event.flags = event.flags.subtracting(hyperMask).union(realFlags)
+                }
+            }
+
+            // Another program's keystroke — an automation typing unattended, say — is
+            // never read as part of a hold the hardware cannot vouch for, never starts
+            // one, and never counts as a key the user is holding.
+            if foreign {
+                if hyperDown, foreignJoinsHold() {
+                    // A person is genuinely holding Caps Lock; treat it like theirs.
+                } else {
+                    noticeCopyKeystroke(type: type, key: key, flags: event.flags)
+                    return Unmanaged.passUnretained(event)
+                }
+            }
+
+            // Only while the hardware has not earned trust: once it has, its report of
+            // the press arrives before any letter does and there is nothing to adopt.
+            if type == .keyDown, !hyperDown, !foreign, !trust.isTrusted, shouldAdoptPendingHold() {
                 adoptPendingHold(triggeredBy: key)
             }
 
-            if type == .keyDown {
-                heldKeys[key] = CFAbsoluteTimeGetCurrent()
-            } else {
-                heldKeys[key] = nil
+            if !foreign {
+                if type == .keyDown {
+                    heldKeys[key] = CFAbsoluteTimeGetCurrent()
+                } else {
+                    heldKeys[key] = nil
+                }
             }
 
             if hyperDown {
                 usedDuringHold = true
                 if let target = config.bindings[key] {
                     if type == .keyDown {
-                        if !swallowedKeys.contains(key) {
+                        // Auto-repeat of a press already handled is eaten silently. A
+                        // *fresh* press is dispatched even if the key is still listed:
+                        // that entry is a release that never arrived.
+                        if !swallowedKeys.contains(key) || !isAutorepeat {
                             swallowedKeys.insert(key)
                             log.info("hyper+\(Keys.name(for: key), privacy: .public) -> \(target.description, privacy: .public)")
-                            dispatch(target, key: key)
+                            dispatch(target, key: key, config: config)
                         }
                         return nil
                     }
                     // A hold-to-peek chord ends when either half of the chord is
-                    // released. Do this even for a racing chord whose key-down reached
-                    // the application before the delayed Caps Lock event did; that
-                    // path deliberately has no entry in `swallowedKeys`.
+                    // released, including for a racing chord with no swallowed entry.
                     DispatchQueue.main.async { AppLauncher.shared.endPeek(for: key) }
-                    // Only swallow a release whose press we swallowed. A key that went
-                    // down before the hyper key did was already delivered, and eating
-                    // its release would leave that application holding a key forever.
+                    // Only swallow a release whose press we swallowed: eating the release
+                    // of a key already delivered would leave that application holding it.
                     guard swallowedKeys.remove(key) != nil else {
                         return Unmanaged.passUnretained(event)
                     }
                     return nil
+                }
+                guard config.hyperSendsModifiers else {
+                    // Hyper only acts on its own bindings; everything else is untouched.
+                    return Unmanaged.passUnretained(event)
                 }
                 // A key joined the hold, so this is definitely not a tap: the
                 // modifiers have to be down before the key reaches the application.
@@ -446,10 +560,25 @@ final class HyperTap {
             }
 
             // Hyper was released between this key's down and up; swallow the orphan
-            // key-up so the application never sees an unpaired release.
+            // key-up so the application never sees an unpaired release, and the
+            // auto-repeat of a key still held so it does not start typing. A *fresh*
+            // key-down means the release we were waiting to eat was lost — swallowing it
+            // would make the user's next ordinary press of that letter vanish.
             if swallowedKeys.contains(key) {
-                if type == .keyUp { swallowedKeys.remove(key) }
-                return nil
+                if type == .keyUp {
+                    swallowedKeys.remove(key)
+                    return nil
+                }
+                switch HyperHoldWatchdogPolicy.orphanKeyDown(isAutorepeat: isAutorepeat) {
+                case .swallow:
+                    return nil
+                case .forgetAndPass:
+                    swallowedKeys.remove(key)
+                    log.warning("""
+                        release of swallowed \(Keys.name(for: key), privacy: .public) was \
+                        never delivered; letting this fresh press through
+                        """)
+                }
             }
 
             noticeCopyKeystroke(type: type, key: key, flags: event.flags)
@@ -460,18 +589,105 @@ final class HyperTap {
         }
     }
 
+    // MARK: - The trigger
+
+    /// The keyboard reports Caps Lock (or a real F19) going down or up.
+    private func physicalTriggerChanged(down: Bool) {
+        dispatchPrecondition(condition: .onQueue(queue))
+        let now = CFAbsoluteTimeGetCurrent()
+        // Echoes only follow while Caps Lock is actually remapped to F19. During the
+        // recording window it is F18, and before apply / after restore it is Caps Lock.
+        let remapped = HIDRemapper.isMappingActive && !HIDRemapper.isRecordingWindowOpen
+
+        guard down else {
+            if remapped { echoes.recordHardwareUp(at: now) }
+            // A release always ends a hold the hardware saw, whatever else changed
+            // meanwhile — the guards below only decide whether a hold may *start*.
+            guard hyperDown, holdEndsOnHardwareRelease else { return }
+            releaseHyper(allowTapAction: true)
+            return
+        }
+
+        guard remapped else { return }
+        if hyperDown {
+            // An adopted or event-driven hold the hardware now confirms. Its echo is
+            // already accounted for by that hold.
+            echoes.recordHardwareDown(at: now, handled: true)
+            holdEndsOnHardwareRelease = true
+            return
+        }
+        // Only with a live tap: without one nothing would be intercepted, and a hold
+        // that only presses modifiers is Hyper half-working.
+        let starts = config.enabled && trust.isTrusted && tapPort.current != nil
+        echoes.recordHardwareDown(at: now, handled: starts)
+        if starts { pressHyper(source: .hardware) }
+    }
+
+    /// An F19 key-down event: the echo of a press the hardware already reported, or a
+    /// trigger the hardware did not see.
+    private func triggerKeyDownEvent(_ event: CGEvent, sourcePID: Int64) {
+        // A held key repeating is never a new press.
+        guard event.getIntegerValueField(.keyboardEventAutorepeat) == 0 else { return }
+        let now = CFAbsoluteTimeGetCurrent()
+
+        if let handled = echoes.consumeDown(at: now) {
+            // The hardware vouched for this press, so this event is hardware too: learn
+            // what source PID hardware events carry, and let the hardware drive holds.
+            if hardwarePID != sourcePID {
+                log.notice("hardware key events carry source PID \(sourcePID); using that")
+                hardwarePID = sourcePID
+            }
+            if trust.confirm() {
+                log.notice("raw keyboard reports confirmed; Caps Lock is now tracked from the hardware")
+            }
+            awaitingTriggerEvent = false
+            // The press already had its hold (possibly already over — a quick tap), or a
+            // hold is running anyway: this echo adds nothing.
+            guard !handled, !hyperDown else { return }
+            // Seen by the hardware but never handled — the press that earned trust. If
+            // it is still held, start the hold now and let the hardware end it. If it is
+            // already over, do nothing: a hold opened from a late echo is exactly the
+            // phantom that fired the tap action twice and, with its own echo lost, could
+            // latch ⌘⌃⌥⇧ again. One tap action missed, once per launch, is the price.
+            guard monitor.isDown else {
+                log.info("hyper press that earned hardware trust was already released; not replaying it")
+                return
+            }
+            pressHyper(source: .event)
+            holdEndsOnHardwareRelease = true
+            return
+        }
+
+        if trust.isTrusted, trust.miss() {
+            log.error("""
+                \(HardwareTriggerTrust.missesToWithdraw) hyper key presses arrived that the \
+                keyboards never reported; tracking it from the event stream again
+                """)
+        }
+        awaitingTriggerEvent = false
+        pressHyper(source: .event)
+    }
+
+    /// An F19 key-up event.
+    private func triggerKeyUpEvent() {
+        let isEcho = echoes.consumeUp(at: CFAbsoluteTimeGetCurrent())
+        guard hyperDown else { return }
+        // The echo of an *earlier* press's release, landing after this hold already
+        // began (a quick double tap). This hold ends on its own hardware release.
+        if holdEndsOnHardwareRelease, isEcho { return }
+        releaseHyper(allowTapAction: true)
+    }
+
     // MARK: - Binding dispatch
 
-    private func dispatch(_ target: LaunchTarget, key: CGKeyCode) {
+    private func dispatch(_ target: LaunchTarget, key: CGKeyCode, config: Config) {
         switch target {
         case .action(let action):
-            ClipboardManager.shared.perform(action)
+            // Off the tap's queue: `togglePanel` builds and shows the whole clipboard
+            // panel. A paste queued from here still waits for the hyper release through
+            // `runAfterHyperRelease`, which is checked when the block runs.
+            DispatchQueue.main.async { ClipboardManager.shared.perform(action) }
         case .bundleID, .path:
-            // Hopped off the tap callback deliberately. `beginPeek` ends any peek that is
-            // already running, and that path makes accessibility calls into another
-            // process (`AXHidden`, the Hide menu item) plus a `NSWorkspace` lookup. A
-            // callback that overruns gets the whole tap switched off by the system, which
-            // is the failure this is here to avoid; the queue keeps the order.
             let repeatPress = config.repeatPress
             DispatchQueue.main.async {
                 if repeatPress == .peek {
@@ -483,18 +699,20 @@ final class HyperTap {
         }
     }
 
-    /// Runs `body` once the hyper key is no longer held.
+    /// Runs `body` on main once the hyper key is no longer held.
     ///
     /// Anything that synthesizes a keystroke has to wait: at the moment a hyper
     /// binding fires, ⌘⌃⌥⇧ are latched, so a ⌘V posted right then arrives as ⌘⌃⌥⇧V
     /// and pastes nothing. The delay after the release lets the four `flagsChanged`
     /// events land in the target application first.
     func runAfterHyperRelease(_ body: @escaping () -> Void) {
-        guard hyperDown else {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.02, execute: body)
-            return
+        queue.async {
+            guard self.hyperDown else {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.02, execute: body)
+                return
+            }
+            self.afterRelease.append(body)
         }
-        afterRelease.append(body)
     }
 
     private func drainAfterRelease() {
@@ -507,92 +725,207 @@ final class HyperTap {
     }
 
     /// The clipboard monitor's fast path. Seeing ⌘C or ⌘X here means the pasteboard is
-    /// about to change, which is a far better signal than a poll — and it is only
-    /// available because this process already taps every key on the machine.
+    /// about to change, which is a far better signal than a poll.
     private func noticeCopyKeystroke(type: CGEventType, key: CGKeyCode, flags: CGEventFlags) {
         guard type == .keyDown, flags.contains(.maskCommand),
               key == Keys.cKey || key == Keys.xKey else { return }
-        // Snapshot in the event callback, before the command reaches the application.
-        // Looking up the frontmost process after the pasteboard changes is too late: a
-        // fast app switch could then make an ignored app's copy look like another app.
-        // Read the cache maintained by `didActivateApplicationNotification` rather than
-        // asking NSWorkspace here: this runs on every ⌘C, inside the tap callback. The
-        // fallback covers the one window where the cache has nothing — between launch and
-        // the first application switch — which would otherwise file every copy the user
-        // makes in their already-open editor as coming from an unknown application.
-        let source = (AppLauncher.shared.cachedFrontmostApplication
-            ?? NSWorkspace.shared.frontmostApplication)
-            .map(ClipboardCaptureSource.init(application:)) ?? .unknown
-        ClipboardManager.shared.copyKeystrokeObserved(source: source)
+        // Snapshot now, before the command reaches the application: looked up after the
+        // pasteboard changes, a fast app switch could misattribute the copy. The mirror
+        // is empty only between launch and the first application switch; main answers
+        // that one case, a moment later.
+        if let source = AppLauncher.shared.frontmostCaptureSourceSnapshot {
+            DispatchQueue.main.async { ClipboardManager.shared.copyKeystrokeObserved(source: source) }
+        } else {
+            DispatchQueue.main.async {
+                let source = NSWorkspace.shared.frontmostApplication
+                    .map(ClipboardCaptureSource.init(application:)) ?? .unknown
+                ClipboardManager.shared.copyKeystrokeObserved(source: source)
+            }
+        }
     }
 
     // MARK: - Hyper modifier synthesis
 
-    private func pressHyper() {
-        guard !hyperDown else { return }  // key repeat
+    private func pressHyper(source: HoldSource) {
+        guard !hyperDown else { return }
         hyperDown = true
+        holdSource = source
+        holdEndsOnHardwareRelease = source == .hardware
         usedDuringHold = false
         hyperDownAt = CFAbsoluteTimeGetCurrent()
-        log.info("hyper down")
+        secureInputAtPress = Self.secureInputEnabled
+        log.info("hyper down (\(source == .hardware ? "hardware" : "event", privacy: .public))")
         pruneReleasedKeys()
         adoptRacingChord()
         armHoldWatchdog()
         armModifierInjection()
     }
 
-    /// Whether the hyper key is held *right now*, according to the HID layer rather
-    /// than according to which events have reached us.
-    private var triggerIsPhysicallyDown: Bool {
+    /// Whether the hyper key is held *right now*, according to the window server's key
+    /// state — fast, but known to latch; see `shouldAdoptPendingHold`.
+    private var triggerEventStateDown: Bool {
         CGEventSource.keyState(.combinedSessionState, key: Keys.hyperTrigger)
     }
 
     /// Starts the hold early, on the first key that arrives while the hyper key is
-    /// already physically down.
+    /// already physically down but its delayed event has not.
     ///
-    /// **macOS delivers the Caps Lock key-down late — measured here at 100–150ms.** The
-    /// remap to F19 takes the key out of the caps-lock *state* machinery, but the press
-    /// still goes through the same debounce, so the event surfaces long after the finger
-    /// landed. Anything that watches the keyboard ahead of this tap sees the press
-    /// immediately; we are the ones running blind, for an eighth of a second.
-    ///
-    /// Everything odd about chords came from taking that delay at face value:
-    ///
-    ///   * A letter pressed inside the blind window arrives *before* the hyper key-down,
-    ///     so it looked like an ordinary keystroke — passed through, typed, no launch.
-    ///   * If the letter was also released in that window, the hold looked untouched from
-    ///     start to finish, so the press was judged a bare tap and `tapAction` fired —
-    ///     switching applications and opening the voice input at the same time.
-    ///
-    /// Polling the hardware settles it without heuristics or timing windows: if the key
-    /// is down, it is down, whatever the queue has got round to telling us.
+    /// **macOS delivers the Caps Lock key-down late — measured here at 100–150ms.** A
+    /// letter pressed inside that blind window arrived before the hyper key-down and was
+    /// typed instead of launching. Only used until the hardware has earned trust: after
+    /// that, its report of the press arrives first and nothing needs adopting.
     private func adoptPendingHold(triggeredBy key: CGKeyCode) {
         log.info("""
             hyper key is physically down but its event has not arrived — \
             adopting \(Keys.name(for: key), privacy: .public) into the hold
             """)
-        pressHyper()
+        pressHyper(source: .event)
+        awaitingTriggerEvent = true
+        holdEndsOnHardwareRelease = monitor.isDown
+    }
+
+    /// The fast question first: the event state is free to read and almost always "up",
+    /// so the raw read only happens when it claims otherwise. See
+    /// `HyperHoldWatchdogPolicy.shouldAdoptPendingHold` for why it cannot decide alone.
+    private func shouldAdoptPendingHold() -> Bool {
+        guard triggerEventStateDown else {
+            if eventStateDistrusted {
+                eventStateDistrusted = false
+                log.info("hyper key event state reads up again; trusting it for early chords")
+            }
+            return false
+        }
+        guard !adoptionSuspended else { return false }
+        let physical: Bool? = monitor.isDown ? true : monitor.polledDown
+        if physical == false { distrustEventState() }
+        return HyperHoldWatchdogPolicy.shouldAdoptPendingHold(
+            eventStateDown: true, physicalKeyDown: physical,
+            eventStateDistrusted: eventStateDistrusted,
+            adoptionSuspended: adoptionSuspended
+        )
+    }
+
+    private func distrustEventState() {
+        guard !eventStateDistrusted else { return }
+        eventStateDistrusted = true
+        log.error("""
+            system reports the hyper key down while it is not; ignoring that reading \
+            until it recovers, so ordinary typing is not read as hyper chords
+            """)
+    }
+
+    // MARK: - Stale holds
+
+    /// Whether any process holds secure event input right now. See
+    /// `HyperHoldWatchdogPolicy.secureInputInterrupted` for why this matters to a hold.
+    private static var secureInputEnabled: Bool { IsSecureEventInputEnabled() }
+
+    /// The best available answer to "is Caps Lock physically held right now?" for the
+    /// current hold.
+    ///
+    ///   * A hold the hardware saw: its callbacks, cross-checked against a poll of the
+    ///     devices holding it — a release whose callback was missed still reads "up".
+    ///   * Any other hold: the poll alone, exactly as before the hardware was tracked.
+    ///     Never "cannot tell" for a hold the poll can answer: that would hand the hold
+    ///     the 10-second unknown-state fallback instead of the 0.4s first check.
+    private func physicalReading() -> Bool? {
+        if holdEndsOnHardwareRelease {
+            guard monitor.isDown else { return false }
+            // The poll may overrule a callback's "down" only once the hold is as old as
+            // the watchdog's first check always was — no stricter than before.
+            let heldFor = CFAbsoluteTimeGetCurrent() - hyperDownAt
+            if heldFor >= rawCheckMinimumAge, monitor.pressedDevicesPolledDown == false {
+                return false
+            }
+            return true
+        }
+        return monitor.polledDown
+    }
+
+    /// Whether another program's keystroke may be read as part of the current hold.
+    private func foreignJoinsHold() -> Bool {
+        SyntheticInputPolicy.foreignKeyJoinsHold(physicalKeyDown: physicalReading())
+    }
+
+    /// Why the current hold can no longer be trusted, or `nil` if it still can.
+    ///
+    /// Asked when an ordinary key arrives mid-hold, so a stale hold is ended *before*
+    /// the keystroke is turned into a chord rather than on the watchdog's next tick.
+    private func staleHoldReason() -> String? {
+        if HyperHoldWatchdogPolicy.secureInputInterrupted(
+            atPress: secureInputAtPress, now: Self.secureInputEnabled
+        ) {
+            return "secure input switched on during the hold"
+        }
+        let heldFor = CFAbsoluteTimeGetCurrent() - hyperDownAt
+        // A hold the hardware saw has an authoritative answer at any age; one it did
+        // not is given the watchdog's first-tick grace, exactly as before.
+        let minimumAge = holdEndsOnHardwareRelease ? 0 : rawCheckMinimumAge
+        if HyperHoldWatchdogPolicy.keystrokeEndsHold(
+            physicalKeyDown: physicalReading(), heldFor: heldFor, minimumAge: minimumAge
+        ) {
+            return "the keyboard reports the hyper key up but its release never reached the tap"
+        }
+        return nil
+    }
+
+    /// The one way a hold ends when its own release did not end it.
+    ///
+    /// Everything abnormal funnels through here so that every such end leaves a
+    /// persistent record of *why*, drops keys whose releases were probably lost alongside
+    /// the trigger's, releases the modifiers without firing a tap action, and stops early
+    /// adoption from immediately starting the same stale hold over again.
+    private func endStaleHold(reason: String) {
+        guard hyperDown else { return }
+        let heldMs = Int((CFAbsoluteTimeGetCurrent() - hyperDownAt) * 1000)
+        log.error("""
+            ending hyper hold after \(heldMs)ms: \(reason, privacy: .public) — \
+            \(self.stateReport(), privacy: .public)
+            """)
+        pruneReleasedKeys()
+        monitor.resyncFromPoll()
+        releaseHyper(allowTapAction: false)
+        suspendAdoption()
+    }
+
+    private func suspendAdoption() {
+        guard !adoptionSuspended else { return }
+        adoptionSuspended = true
+        log.info("early chord adoption suspended until the hyper key is seen again")
+    }
+
+    /// Everything a post-mortem of a stuck hold needs, on one line.
+    private func stateReport() -> String {
+        var secure = "secureInput=\(Self.secureInputEnabled)"
+        if let session = CGSessionCopyCurrentDictionary() as? [String: Any],
+           let pid = session["kCGSSessionSecureInputPID"] as? pid_t {
+            let name = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier ?? "pid \(pid)"
+            secure += " (\(name))"
+        }
+        let eventState = triggerEventStateDown
+        return """
+            \(secure) secureAtPress=\(secureInputAtPress) \
+            source=\(holdSource == .hardware ? "hardware" : "event") \
+            hardwareTrusted=\(trust.isTrusted) endsOnHardwareRelease=\(holdEndsOnHardwareRelease) \
+            adopted=\(awaitingTriggerEvent) injected=\(modifiersInjected) \
+            eventStateF19=\(eventState) raw=[\(monitor.report)] \
+            held=[\(heldKeys.keys.map { Keys.name(for: $0) }.joined(separator: ","))] \
+            swallowed=[\(swallowedKeys.map { Keys.name(for: $0) }.joined(separator: ","))]
+            """
     }
 
     /// Handles the chord where the other key beat the hyper key to the wire.
     ///
-    /// Pressed as one gesture, the two key-downs can arrive in either order — measured
-    /// here, the letter has landed a single millisecond first. At that moment the hyper
-    /// key was not down yet, so the letter went downstream like any other keystroke and
-    /// got typed. That part cannot be taken back.
-    ///
-    /// What can still be salvaged is the intent. A key already being held means this was
-    /// never a bare tap, so `tapAction` must not fire — otherwise a chord meant to switch
-    /// applications ends up opening the voice input instead. And if that key is bound,
-    /// running its binding is what the user was asking for.
-    ///
-    /// The window is deliberately tight. Only a key pressed within a couple of frames of
-    /// the hyper key can plausibly be part of the same gesture; anything older is someone
-    /// mid-sentence who then reached for Caps Lock, and launching an application at them
-    /// would be worse than doing nothing.
+    /// Pressed as one gesture, the two key-downs can arrive in either order. The letter
+    /// that won has already been typed — that cannot be taken back — but a key already
+    /// held means this was never a bare tap, and if that key is bound, running its
+    /// binding is what the user was asking for. The window is deliberately tight:
+    /// anything older is someone mid-sentence who then reached for Caps Lock.
     private func adoptRacingChord() {
         guard !heldKeys.isEmpty else { return }
         usedDuringHold = true
 
+        let config = self.config
         let now = CFAbsoluteTimeGetCurrent()
         for (key, downAt) in heldKeys where now - downAt < chordGrace {
             guard let target = config.bindings[key] else { continue }
@@ -601,36 +934,18 @@ final class HyperTap {
                 \(target.description, privacy: .public) \
                 (key arrived \(Int((now - downAt) * 1000))ms before the hyper key)
                 """)
-            dispatch(target, key: key)
+            dispatch(target, key: key, config: config)
         }
     }
 
     private let chordGrace: CFAbsoluteTime = 0.03
 
-    /// Drops keys that are latched here but not actually held, according to the HID layer.
+    /// Drops keys that are latched here but not actually held, according to the system.
     ///
-    /// **A key-up can go missing outright.** Measured here: a bound key swallowed during a
-    /// hold, and then neither its key-up nor the trigger's ever reached the tap — the same
-    /// loss `armHoldWatchdog` exists to catch. What the lost event leaves behind is worse
-    /// than the event itself, because nothing on the release path clears these two sets:
-    ///
-    ///   * `heldKeys` keeps a key nobody is holding, so `adoptRacingChord` calls every
-    ///     later press a chord. `usedDuringHold` is then true at every release and
-    ///     `tapAction` never fires again — a hyper key whose holds work perfectly and
-    ///     whose taps silently do nothing, for the rest of the session.
-    ///   * `swallowedKeys` keeps it too, and that set eats the *next* press of that key:
-    ///     the user types an ordinary letter and it vanishes.
-    ///
-    /// Neither heals on its own, and neither is visible to the user as anything but "it
-    /// stopped working". So the question gets asked the way everything else in this file
-    /// asks it — of the hardware, not of the queue. Anything the HID layer says is up gets
-    /// dropped, whatever our own records claim.
-    ///
-    /// The cost is a key released microseconds ago, whose key-up is genuinely still in
-    /// flight: dropping it from `swallowedKeys` lets that orphan through to the
-    /// application. That needs the trigger to be pressed inside those few milliseconds,
-    /// and it costs one unpaired key-up — against a tap action that stays dead until the
-    /// app is restarted.
+    /// **A key-up can go missing outright**, and nothing on the release path clears these
+    /// two sets: `heldKeys` keeping a key nobody holds makes every later press a "chord"
+    /// so `tapAction` never fires again, and `swallowedKeys` keeping it eats the next
+    /// press of that key. So ask, and drop anything the system says is up.
     private func pruneReleasedKeys() {
         for (key, _) in heldKeys where !CGEventSource.keyState(.combinedSessionState, key: key) {
             log.warning("""
@@ -642,33 +957,25 @@ final class HyperTap {
         }
     }
 
-    /// Why the four modifiers are **not** pressed here, at the moment the key goes down.
+    /// Why the four modifiers are **not** pressed at the moment the key goes down.
     ///
-    /// At this instant we cannot yet know whether this is a hold or a tap, and the two
-    /// want opposite things. A hold needs ⌘⌃⌥⇧ latched. A tap wants the machine left
-    /// completely alone — it is going to turn into `tapAction` and nothing else.
-    ///
-    /// Pressing them eagerly and taking them back 100ms later is not free: downstream,
-    /// a modifier press is a real event with real meaning. 微信输入法's voice panel
-    /// treats one as "the user started typing" and closes itself — so a tap meant to
-    /// *close* the panel closed it via the modifiers and then reopened it via the F18
-    /// that followed, which reads as the panel restarting on every tap.
-    ///
-    /// So the decision is deferred to the last moment it can be: the modifiers go down
-    /// when another key joins the hold, or when the press outlives the tap threshold,
-    /// whichever happens first. A tap that stays under the threshold emits nothing at
-    /// all — no modifiers to unwind, and no chance of a stray press being read as input.
+    /// At this instant we cannot yet know whether this is a hold or a tap, and a tap wants
+    /// the machine left completely alone: a modifier press is a real event downstream
+    /// (微信输入法's voice panel reads one as "the user started typing"). So the modifiers
+    /// go down when another key joins the hold, or when the press outlives the tap
+    /// threshold — and never at all with `hyperSendsModifiers` off.
     private func armModifierInjection() {
         injectWorkItem?.cancel()
+        injectWorkItem = nil
+        guard config.hyperSendsModifiers else { return }
         let item = DispatchWorkItem { [weak self] in self?.injectModifiers() }
         injectWorkItem = item
-        DispatchQueue.main.asyncAfter(
-            deadline: .now() + .milliseconds(config.tapThresholdMs), execute: item
-        )
+        queue.asyncAfter(deadline: .now() + .milliseconds(config.tapThresholdMs), execute: item)
     }
 
     private func injectModifiers() {
-        guard hyperDown, !modifiersInjected else { return }
+        dispatchPrecondition(condition: .onQueue(queue))
+        guard hyperDown, !modifiersInjected, config.hyperSendsModifiers else { return }
         modifiersInjected = true
         injectWorkItem?.cancel()
         injectWorkItem = nil
@@ -676,10 +983,8 @@ final class HyperTap {
         postFlags(pressSteps(base: realFlags, mask: hyperMask))
     }
 
-    /// The keys behind a mask, in `modifierOrder`. Filtering rather than reordering is
-    /// what keeps that comment's guarantees intact for a subset: drop Command from the
-    /// mask and Shift does not inherit the last slot, it simply moves up behind whatever
-    /// is still there, and dropping Shift removes the lone-shift hazard outright.
+    /// The keys behind a mask, in `modifierOrder`. Filtering rather than reordering keeps
+    /// that comment's guarantees intact for a subset.
     private func modifierKeys(in mask: CGEventFlags) -> [CGKeyCode] {
         modifierOrder.filter { !(Keys.modifierFlags[$0] ?? []).intersection(mask).isEmpty }
     }
@@ -704,58 +1009,71 @@ final class HyperTap {
         }
     }
 
-    /// Guards the one failure the tap cannot see: a key-up that never arrives, because
-    /// secure input started while the key was held. Four latched modifiers make the
-    /// machine unusable, so it has to be caught.
+    /// Guards the failures the hardware callbacks cannot see on their own.
     ///
-    /// This is one shot, cancelled by the normal key-up, and it does not release
-    /// blindly — it asks the raw keyboard HID elements whether the physical Caps Lock is
-    /// genuinely still down and re-arms if so. `CGEventSource.keyState(F19)` is not a
-    /// substitute: after hidutil remaps Caps Lock it falsely turns `false` during a real
-    /// long hold, which used to cut Hyper off at exactly 400ms.
-    ///
-    /// The interval is what bounds the damage, and latched modifiers are not the whole of
-    /// it: for as long as this believes the key is down, every ordinary keystroke is read
-    /// as part of a hyper chord. Measured here across a 5s window, four real ⌘W presses
-    /// were each swallowed and turned into an application switch. So it polls at
-    /// `holdWatchdogInterval` rather than waiting one long timeout — a `keyState` read a
-    /// few times a second, and only while the key is held, is not worth optimising away.
+    /// One shot, cancelled by the normal release, re-armed every tick while the hold
+    /// lasts. Secure input is checked on every tick, and the ticks are short, because that
+    /// check has to land *while* secure input is on: the moment it ends, the evidence is
+    /// gone and a stale hold looks exactly like a live one. Everything else — the physical
+    /// reading, the adoption grace, the ceilings — waits until the hold is
+    /// `rawCheckMinimumAge` old, where the first check always was.
     private func armHoldWatchdog() {
         holdWatchdog?.cancel()
         let item = DispatchWorkItem { [weak self] in
             guard let self, self.hyperDown else { return }
-            let physicalState = HIDRemapper.isPhysicalTriggerDown
+            if HyperHoldWatchdogPolicy.secureInputInterrupted(
+                atPress: self.secureInputAtPress, now: Self.secureInputEnabled
+            ) {
+                self.endStaleHold(reason: "secure input switched on during the hold")
+                return
+            }
             let heldFor = CFAbsoluteTimeGetCurrent() - self.hyperDownAt
-            let peekActive = AppLauncher.shared.isPeekActive
+            guard heldFor >= self.rawCheckMinimumAge else {
+                self.armHoldWatchdog()
+                return
+            }
+            let physicalState = self.physicalReading()
+            let peekActive = AppLauncher.shared.isPeekActiveSnapshot
             if self.config.debug {
                 let state = physicalState.map { $0 ? "down" : "up" } ?? "unavailable"
-                self.log.info("hold watchdog rawHID=\(state, privacy: .public) heldMs=\(Int(heldFor * 1000)) peek=\(peekActive)")
+                self.log.info("hold watchdog physical=\(state, privacy: .public) heldMs=\(Int(heldFor * 1000)) peek=\(peekActive)")
             }
             if !HyperHoldWatchdogPolicy.shouldRelease(
-                physicalKeyDown: physicalState, heldFor: heldFor, peekActive: peekActive
+                physicalKeyDown: physicalState, heldFor: heldFor, peekActive: peekActive,
+                awaitingTriggerEvent: self.awaitingTriggerEvent
             ) {
-                // A keyboard that does not expose readable elements should not lose the
-                // feature altogether. Keep the hold alive for a bounded interval; the
-                // normal key-up still ends it immediately, while the hard limit prevents
-                // inaccessible HID state from leaving four modifiers stuck forever.
                 self.armHoldWatchdog()
             } else {
-                self.log.warning("hyper key-up was never delivered; releasing modifiers")
-                // The stream dropped an event, so assume it dropped more than one:
-                // whatever else is latched from this hold is suspect too.
-                self.pruneReleasedKeys()
-                self.releaseHyper(allowTapAction: false)
+                let reason: String
+                if self.awaitingTriggerEvent {
+                    // Adopted on the event state's word, and the trigger never showed:
+                    // that reading was stale, so stop letting it start holds.
+                    reason = "adopted hold never received its hyper key-down"
+                    self.distrustEventState()
+                } else if heldFor >= HyperHoldWatchdogPolicy.holdLimit(peekActive: peekActive) {
+                    reason = "hold reached its \(Int(HyperHoldWatchdogPolicy.holdLimit(peekActive: peekActive)))s ceiling without a release"
+                } else {
+                    reason = "hyper key release was never delivered"
+                }
+                self.endStaleHold(reason: reason)
             }
         }
         holdWatchdog = item
-        DispatchQueue.main.asyncAfter(deadline: .now() + holdWatchdogInterval, execute: item)
+        queue.asyncAfter(deadline: .now() + holdWatchdogInterval, execute: item)
     }
 
-    private let holdWatchdogInterval: TimeInterval = 0.4
+    /// The tick. Short for the secure-input check — see `armHoldWatchdog`.
+    private let holdWatchdogInterval: TimeInterval = 0.1
+    /// How old a hold the hardware did not see must be before a raw reading alone may end
+    /// it. Younger holds are left to their key-up, so a trigger from a device without
+    /// readable elements keeps its quick chords.
+    private let rawCheckMinimumAge: TimeInterval = 0.4
 
     private func releaseHyper(allowTapAction: Bool) {
         guard hyperDown else { return }
         hyperDown = false
+        awaitingTriggerEvent = false
+        holdEndsOnHardwareRelease = false
         holdWatchdog?.cancel()
         holdWatchdog = nil
         injectWorkItem?.cancel()
@@ -767,7 +1085,6 @@ final class HyperTap {
         }
 
         // Releasing Hyper also releases the chord, even if the letter is still down.
-        // Its eventual key-up remains swallowed by the normal orphan-release path.
         DispatchQueue.main.async { AppLauncher.shared.endActivePeek() }
 
         let heldMs = (CFAbsoluteTimeGetCurrent() - hyperDownAt) * 1000
@@ -806,10 +1123,42 @@ final class HyperTap {
         }
     }
 
+    /// The release half of a tap action whose press has gone out, or nil. Bumping
+    /// `tapActionGeneration` cancels a press not yet sent.
+    private var tapActionRelease: (() -> Void)?
+    private var tapActionGeneration = 0
+
+    /// Called by every reset — quit included. A press still waiting is cancelled, and a
+    /// press already sent gets its release now: otherwise quitting within those few
+    /// milliseconds leaves F18, or the tap's modifiers, held down system-wide.
+    private func finishTapActionInFlight() {
+        tapActionGeneration &+= 1
+        let release = tapActionRelease
+        tapActionRelease = nil
+        release?()
+    }
+
+    /// Sends the press now and schedules its release, both owned by this generation.
+    private func runTapAction(press: @escaping () -> Void, release: @escaping () -> Void) {
+        let generation = tapActionGeneration
+        queue.asyncAfter(deadline: .now() + .milliseconds(tapActionDelayMs)) { [weak self] in
+            guard let self, self.tapActionGeneration == generation else { return }
+            press()
+            self.tapActionRelease = release
+            self.queue.asyncAfter(deadline: .now() + .milliseconds(self.config.tapActionHoldMs)) {
+                guard self.tapActionGeneration == generation, let pending = self.tapActionRelease
+                else { return }
+                self.tapActionRelease = nil
+                pending()
+            }
+        }
+    }
+
     private func fireKeyTap(code: CGKeyCode, flags: CGEventFlags) {
         guard let eventSource else { return }
+        let debug = config.debug
 
-        let post = { [magic, nonCoalesced, log, debug = config.debug] (down: Bool) in
+        let post = { [magic, nonCoalesced, log] (down: Bool) in
             guard let event = CGEvent(keyboardEventSource: eventSource, virtualKey: code, keyDown: down)
             else { return }
             event.flags = flags.union(nonCoalesced)
@@ -817,33 +1166,24 @@ final class HyperTap {
             event.post(tap: .cghidEventTap)
             if debug { log.info("tap action \(down ? "down" : "up", privacy: .public) keycode=\(code)") }
         }
-
-        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(tapActionDelayMs)) {
-            post(true)
-            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(self.config.tapActionHoldMs)) {
-                post(false)
-            }
-        }
+        runTapAction(press: { post(true) }, release: { post(false) })
     }
 
     /// A tap made of nothing but modifiers — for recorders that refuse to store a key
     /// code (see `TapAction.modifiers`). They go down in `modifierOrder`, stay down for
-    /// the same `tapActionHoldMs` any other tap gets, and unwind.
-    ///
-    /// The mask is deliberately allowed to overlap the hyper mask. Nothing collides,
-    /// because this only runs on a path where no hyper modifier was ever injected: a
-    /// press that outlives `tapThresholdMs`, or one with another key in it, is not a tap
-    /// and never reaches here. So ⌃⌥⌘ posted from here is the only clean ⌃⌥⌘ the system
-    /// ever sees from us — a hyper hold always carries Shift on top.
+    /// `tapActionHoldMs`, and unwind. Only runs on a path where no hyper modifier was
+    /// ever injected, so nothing collides with the hyper mask.
     private func fireModifierTap(mask: CGEventFlags) {
         guard eventSource != nil else { return }
-        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(tapActionDelayMs)) { [weak self] in
+        // Decided when the press goes out, and captured for the release: a modifier the
+        // user presses meanwhile must not remove a key from the release, or ours stays
+        // down. `base` is still read live, so their new modifier shows up in the flags.
+        var emit: CGEventFlags = []
+        runTapAction(press: { [weak self] in
             guard let self else { return }
-            // Whatever the user already holds is left alone: pressing a modifier that is
-            // physically down would post a second key-down for it, and the matching
-            // key-up would then read as a release of a key still being held. The flags
-            // the receiver ends up with are the same either way — `base` puts them there.
-            let emit = mask.subtracting(self.realFlags)
+            // Whatever the user already holds is left alone: a second key-down for a
+            // modifier that is physically down would make our key-up read as its release.
+            emit = mask.subtracting(self.realFlags)
             guard !emit.isEmpty else {
                 self.log.info("tap action modifiers already held; nothing to send")
                 return
@@ -852,12 +1192,45 @@ final class HyperTap {
                 self.log.info("tap action modifiers \(String(emit.rawValue, radix: 16), privacy: .public)")
             }
             self.postFlags(self.pressSteps(base: self.realFlags, mask: emit))
-            // `emit` is captured, not recomputed: a modifier the user presses during
-            // these 70ms must not remove a key from the release, or ours stays down.
-            // `base` is still read live, so their new modifier shows up in the flags.
-            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(self.config.tapActionHoldMs)) {
-                self.postFlags(self.releaseSteps(base: self.realFlags, mask: emit))
-            }
-        }
+        }, release: { [weak self] in
+            guard let self, !emit.isEmpty else { return }
+            self.postFlags(self.releaseSteps(base: self.realFlags, mask: emit))
+        })
+    }
+}
+
+/// The thread the tap's run loop source lives on.
+///
+/// Its only job is to receive events and hand them to `HyperTap.queue`; nothing else is
+/// ever scheduled here, so nothing can sit between a keystroke and its handling.
+private final class TapThread: Thread {
+    private let source: CFRunLoopSource
+    private let ready = DispatchSemaphore(value: 0)
+    private var runLoop: CFRunLoop?
+
+    init(source: CFRunLoopSource) {
+        self.source = source
+        super.init()
+        name = "\(Hyper.subsystem).tap"
+        qualityOfService = .userInteractive
+    }
+
+    override func main() {
+        let loop = CFRunLoopGetCurrent()!
+        runLoop = loop
+        CFRunLoopAddSource(loop, source, .commonModes)
+        ready.signal()
+        CFRunLoopRun()
+    }
+
+    func startAndWait() {
+        start()
+        ready.wait()
+    }
+
+    func stopRunLoop() {
+        guard let runLoop else { return }
+        CFRunLoopRemoveSource(runLoop, source, .commonModes)
+        CFRunLoopStop(runLoop)
     }
 }
