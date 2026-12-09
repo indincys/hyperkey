@@ -27,6 +27,11 @@ fi
 
 # Tests run on the host's own architecture and in debug — the point is the assertions,
 # not the build flavour. `set -e` aborts the build if any of them fail.
+# SKIP_TESTS=1 is for an everyday install build, where the tests that matter were just
+# run on their own. A release never sets it: release.sh calls this script as it is.
+if [ "${SKIP_TESTS:-0}" = "1" ]; then
+    echo "==> swift test（已跳过：SKIP_TESTS=1）"
+else
 echo "==> swift test"
 TEST_ARGS=()
 if [ "${SKIP_WALL_CLOCK_PERF_TESTS:-0}" = "1" ]; then
@@ -59,6 +64,7 @@ if ! swift test ${TEST_ARGS[@]+"${TEST_ARGS[@]}"} >"$TEST_LOG" 2>&1; then
 fi
 tail -5 "$TEST_LOG"
 rm -f "$TEST_LOG"
+fi
 
 echo "==> swift build (release, arm64)"
 swift build -c release --arch arm64 --product Hyper
