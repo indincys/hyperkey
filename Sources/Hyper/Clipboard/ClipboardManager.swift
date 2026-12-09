@@ -436,6 +436,9 @@ final class ClipboardManager {
         store.onSearchIndexLoaded = {
             NotificationCenter.default.post(name: Self.historyChanged, object: nil)
         }
+        store.onPayloadDemoted = { _ in
+            NotificationCenter.default.post(name: Self.historyChanged, object: nil)
+        }
     }
 
     deinit {

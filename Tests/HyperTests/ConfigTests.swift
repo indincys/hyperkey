@@ -202,6 +202,14 @@ final class ConfigTests: XCTestCase {
         XCTAssertEqual(config.clipboard.maxItemMB, 1)
         XCTAssertEqual(config.clipboard.maxItemBytes, 1024 * 1024)
 
+        // Above what the payload coder can read back, a cap only promises entries that
+        // can be captured and never pasted.
+        try write(#"{"clipboard": {"maxItemMB": 200}}"#)
+        XCTAssertEqual(
+            try XCTUnwrap(ConfigStore.load()).clipboard.maxItemMB,
+            ClipboardSettings.maximumItemMB
+        )
+
         try write(#"{"tapActionHoldMs": 100000}"#)
         XCTAssertEqual(try XCTUnwrap(ConfigStore.load()).tapActionHoldMs, 500)
     }

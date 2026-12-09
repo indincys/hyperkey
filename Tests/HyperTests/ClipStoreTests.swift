@@ -1467,6 +1467,41 @@ final class ClipStoreTests: XCTestCase {
         XCTAssertFalse(exists("data/\(failed.id.uuidString).plist"))
     }
 
+    func testAFailedPayloadWriteDoesNotBlockEveryLaterIndexCommit() throws {
+        let store = makeStore()
+        let good = store.insert(textInsertion("durable baseline"))
+        XCTAssertTrue(store.drainPendingWrites(timeout: 5))
+
+        let dataDirectory = root.appendingPathComponent("data", isDirectory: true)
+        try FileManager.default.setAttributes(
+            [.posixPermissions: 0o500], ofItemAtPath: dataDirectory.path
+        )
+        let demoted = expectation(description: "the unstorable entry is demoted")
+        var demotedID: UUID?
+        store.onPayloadDemoted = { id in
+            demotedID = id
+            demoted.fulfill()
+        }
+        let failed = store.insert(textInsertion("its payload never reaches disk"))
+        wait(for: [demoted], timeout: 5)
+        try FileManager.default.setAttributes(
+            [.posixPermissions: 0o700], ofItemAtPath: dataDirectory.path
+        )
+        XCTAssertEqual(demotedID, failed.id)
+
+        // The row is kept as what it now honestly is: metadata, not something to paste.
+        XCTAssertEqual(store.records.first { $0.id == failed.id }?.oversized, true)
+        XCTAssertNil(store.payload(for: failed.id))
+
+        // And the history goes on being saved. This used to stay false for as long as
+        // the failed entry lived, taking every later copy's index commit with it.
+        let later = store.insert(textInsertion("copied after the failure"))
+        XCTAssertTrue(store.drainPendingWrites(timeout: 5))
+        let persisted = try decodeIndex()
+        XCTAssertEqual(Set(persisted.map(\.id)), [good.id, failed.id, later.id])
+        XCTAssertEqual(persisted.first { $0.id == failed.id }?.oversized, true)
+    }
+
     func testTimedOutDrainCannotLaterCommitItsCancelledSnapshot() throws {
         let queue = DispatchQueue(label: "ClipStoreTests.suspended-io")
         var resumed = false

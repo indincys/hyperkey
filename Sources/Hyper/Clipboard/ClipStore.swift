@@ -188,6 +188,10 @@ final class ClipStore {
     /// Called synchronously, on the main thread, at the end of the sweep.
     var onEvicted: (([UUID]) -> Void)?
 
+    /// An entry whose payload could not be stored and is now a metadata-only row. The
+    /// panel is showing it as pasteable; this is how it finds out otherwise. Main thread.
+    var onPayloadDemoted: ((UUID) -> Void)?
+
     /// Reads that happen once at launch. Separate from `io` so neither the index read
     /// nor the sidecar scan can sit in front of the payload write for something the
     /// user just copied. Serial, so the two reads never compete with each other either.
@@ -2603,12 +2607,12 @@ final class ClipStore {
                     try self.writeProtectedData(payloadData, to: payloadURL)
                     payloadSucceeded = true
                 } catch {
-                    self.failedPayloadIDs.insert(id)
                     log.error("payload write failed for \(id.uuidString, privacy: .public): \(error.localizedDescription, privacy: .public)")
                 }
             }
             guard payloadSucceeded, let pendingData else {
                 self.failedPayloadIDs.insert(id)
+                self.demoteUnstorablePayload(id)
                 return
             }
             do {
@@ -2617,6 +2621,7 @@ final class ClipStore {
             } catch {
                 self.failedPayloadIDs.insert(id)
                 log.error("pending payload journal failed for \(id.uuidString, privacy: .public): \(error.localizedDescription, privacy: .public)")
+                self.demoteUnstorablePayload(id)
                 return
             }
             if let thumbnailData {
@@ -2641,6 +2646,37 @@ final class ClipStore {
         sweep()
         scheduleFlush()
         return record
+    }
+
+    /// Turns an entry whose payload never reached disk into a metadata-only row.
+    ///
+    /// `writeIndexSnapshot` refuses any index that lists a payload it knows is missing,
+    /// which is right for the one commit in flight and was wrong as a permanent state:
+    /// the id stayed in `failedPayloadIDs` until the entry was deleted or aged out, so
+    /// one failed write — a full disk for a moment, or a payload past the coder's
+    /// 64 MiB ceiling — stopped *every* later index commit, silently, for as long as
+    /// thirty days. An `oversized` record is exactly "kept, searchable, not pasteable",
+    /// is excluded from that check, and is what the row honestly is now.
+    ///
+    /// Called on `io`; the record list is main-thread state, so the demotion hops there
+    /// and the id is released back on `io`, after which the next flush can commit.
+    private func demoteUnstorablePayload(_ id: UUID) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            let demoted: Bool
+            if let index = self.records.firstIndex(where: { $0.id == id }),
+               !self.records[index].oversized {
+                self.records[index].oversized = true
+                self.records[index].hasThumbnail = false
+                demoted = true
+            } else {
+                demoted = false
+            }
+            self.io.async { [weak self] in self?.failedPayloadIDs.remove(id) }
+            // Queued behind the release above on the same serial queue.
+            self.scheduleFlush(immediate: true)
+            if demoted { self.onPayloadDemoted?(id) }
+        }
     }
 
     /// Compare-and-swap seam for a classifier that finishes after insertion. The
@@ -3253,6 +3289,48 @@ final class ClipStore {
         }
     }
 
+    /// Whether a queued journal write made it to disk. Read and written only on `io`.
+    private final class QueuedWrite {
+        var failed = false
+    }
+
+    /// `persistTombstones` without the wait, for retention.
+    ///
+    /// The file queue is serial, so the order the caller relies on still holds without
+    /// blocking for it: this write, then the file removals `removeFiles` queues, then the
+    /// index commit `scheduleFlush` queues. What the caller gives up is hearing about a
+    /// failed write before it has taken the rows out of the list, so the answer travels
+    /// with the returned token instead: `removeFiles(for:unlessFailed:)` leaves the
+    /// files alone if the tombstone is not there to explain their absence. An evicted
+    /// row whose files survive is rebuilt at the next launch and evicted again, which is
+    /// the harmless direction to fail in. A user's own deletion keeps the synchronous
+    /// path — there the answer decides whether the row leaves the screen at all.
+    private func queueTombstones(_ ids: [UUID], epoch: UInt64) -> QueuedWrite? {
+        let url: URL
+        let data: Data?
+        if ids.count == 1 {
+            url = tombstoneURL(ids[0])
+            data = encodeJournal(Tombstone(epoch: epoch, id: ids[0]))
+        } else {
+            url = tombstoneDirectory.appendingPathComponent(
+                "\(Self.tombstoneBatchPrefix)\(epoch)-\(UUID().uuidString).json"
+            )
+            data = encodeJournal(TombstoneBatch(epoch: epoch, ids: ids))
+        }
+        guard let data else { return nil }
+        let outcome = QueuedWrite()
+        io.async { [weak self, log] in
+            guard let self else { return }
+            do {
+                try self.writeProtectedData(data, to: url)
+            } catch {
+                outcome.failed = true
+                log.error("clipboard tombstone write failed: \(error.localizedDescription, privacy: .public)")
+            }
+        }
+        return outcome
+    }
+
     /// Puts the last undoable batch back, and returns what it restored. Empty when the
     /// window has passed, when nothing was deleted, or when the batch was already made
     /// permanent by a later deletion.
@@ -3325,7 +3403,7 @@ final class ClipStore {
 
     /// The one place every deletion path funnels through, so neither the in-memory
     /// search text nor a cached thumbnail can outlive the record it belongs to.
-    private func removeFiles(for ids: [UUID]) {
+    private func removeFiles(for ids: [UUID], unlessFailed tombstones: QueuedWrite? = nil) {
         guard vault.isReady else { return }
         digestLock.lock()
         let removedDigests: [(id: UUID, digest: String)] = ids.compactMap { id in
@@ -3353,6 +3431,10 @@ final class ClipStore {
         io.async { [weak self, log] in
             let fm = FileManager.default
             for id in ids { self?.failedPayloadIDs.remove(id) }
+            if tombstones?.failed == true {
+                log.error("keeping \(ids.count) evicted entries' files: their tombstone was not written")
+                return
+            }
             for url in payloads + thumbs + searchTexts + pending {
                 guard fm.fileExists(atPath: url.path) else { continue }
                 do {
@@ -3405,9 +3487,14 @@ final class ClipStore {
         }
 
         guard !doomed.isEmpty else { return }
-        guard persistTombstones(doomed, epoch: indexEpoch &+ 1) else { return }
+        // Not `persistTombstones`: that one waits for the file queue, and this runs at
+        // the end of every `insert` once the history is full — which is its normal
+        // state. The wait was behind the payload `insert` had just queued (up to 20 MiB
+        // to encode, seal and fsync) and behind any index commit in flight, on the main
+        // thread, once per copy.
+        guard let tombstones = queueTombstones(doomed, epoch: indexEpoch &+ 1) else { return }
         records.removeAll { doomedIDs.contains($0.id) }
-        removeFiles(for: doomed)
+        removeFiles(for: doomed, unlessFailed: tombstones)
         log.info("clipboard sweep evicted \(doomed.count) entries")
         scheduleFlush(immediate: doomed.count > 1)
         // Last, so the store is fully consistent before anyone reacts to it.

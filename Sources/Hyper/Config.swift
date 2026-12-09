@@ -157,6 +157,10 @@ struct ClipboardSettings: Equatable {
     /// Per-entry cap. Above this only the metadata is kept, so one enormous copy can
     /// never take the history's disk budget with it.
     var maxItemMB = 20
+    /// The most `maxItemMB` may be. `ClipPayloadCoder` refuses to decode anything past
+    /// 64 MiB encoded, so a cap above that promised entries the store could capture
+    /// and never hand back; 60 leaves the property-list framing its headroom.
+    static let maximumItemMB = 60
     var recordImages = true
     /// Skip anything a password manager marked as a secret. On by default; this is
     /// what makes leaving a clipboard history running safe.
@@ -634,7 +638,10 @@ enum ConfigStore {
             clipboard.enabled = stored.enabled ?? clipboard.enabled
             clipboard.retentionDays = max(1, stored.retentionDays ?? clipboard.retentionDays)
             clipboard.maxItems = max(10, stored.maxItems ?? clipboard.maxItems)
-            clipboard.maxItemMB = max(1, stored.maxItemMB ?? clipboard.maxItemMB)
+            clipboard.maxItemMB = min(
+                ClipboardSettings.maximumItemMB,
+                max(1, stored.maxItemMB ?? clipboard.maxItemMB)
+            )
             clipboard.recordImages = stored.recordImages ?? clipboard.recordImages
             clipboard.skipConcealed = stored.skipConcealed ?? clipboard.skipConcealed
             clipboard.skipTransient = stored.skipTransient ?? clipboard.skipTransient

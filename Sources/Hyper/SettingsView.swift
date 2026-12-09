@@ -880,7 +880,7 @@ private struct ClipboardTab: View {
                             Text("\(model.maxItems) 条").monospacedDigit()
                         }
                     }
-                    Stepper(value: bind(\.maxItemMB), in: 1...200, step: 1) {
+                    Stepper(value: bind(\.maxItemMB), in: 1...ClipboardSettings.maximumItemMB, step: 1) {
                         LabeledContent("单条上限") {
                             Text("\(model.maxItemMB) MB").monospacedDigit()
                         }
