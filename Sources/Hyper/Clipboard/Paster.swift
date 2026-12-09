@@ -26,6 +26,13 @@ enum Paster {
     struct PasteboardSnapshot: Equatable {
         let payload: ClipPayload
         let changeCount: Int
+        /// The "do not record this" markers the pasteboard carried when it was read.
+        ///
+        /// They are not content, so they are not in `payload` — but a snapshot that is
+        /// written back without them turns a password manager's concealed secret into
+        /// ordinary text for every other clipboard tool to record. Hyper ignores its
+        /// own restore; nothing else on the machine does.
+        var privacyMarkers: [String: Data] = [:]
     }
 
     enum RestoreResult: Equatable {
@@ -118,12 +125,27 @@ enum Paster {
     ) -> Result<Placement, PlacementFailure> {
         // An empty payload prepares to an empty output; rejecting it here keeps the
         // failure identical to the one the single-shot path used to report.
-        guard !prepared.output.isEmpty else { return .failure(.emptyPayload) }
+        write(prepared.output, privacyMarkers: [:], to: pasteboard)
+    }
+
+    /// `privacyMarkers` ride on the first item: the conventions they come from are read
+    /// off the pasteboard as a whole, so one carrier is enough.
+    private static func write(
+        _ output: ClipPayload, privacyMarkers: [String: Data], to pasteboard: NSPasteboard
+    ) -> Result<Placement, PlacementFailure> {
+        guard !output.isEmpty else { return .failure(.emptyPayload) }
         var items: [NSPasteboardItem] = []
-        items.reserveCapacity(prepared.output.count)
-        for bucket in prepared.output {
+        items.reserveCapacity(output.count)
+        for bucket in output {
             guard !bucket.isEmpty else { return .failure(.emptyPayload) }
             let item = NSPasteboardItem()
+            if items.isEmpty {
+                for (type, data) in privacyMarkers {
+                    guard item.setData(data, forType: NSPasteboard.PasteboardType(type)) else {
+                        return .failure(.pasteboardRejected)
+                    }
+                }
+            }
             for (type, data) in ClipPasteboardTypePolicy.orderedRepresentations(in: bucket) {
                 guard item.setData(data, forType: NSPasteboard.PasteboardType(type)) else {
                     return .failure(.pasteboardRejected)
@@ -318,11 +340,24 @@ enum Paster {
         return !ClipCapture.fileURLs(from: payload).isEmpty
     }
 
+    private static let privacyMarkerTypes = ClipCapture.concealedTypes
+        .union(ClipCapture.transientTypes)
+    private static let maximumPrivacyMarkerBytes = 1024
+
     static func snapshot(_ pasteboard: NSPasteboard = .general) -> PasteboardSnapshot {
         var payload: ClipPayload = []
+        var markers: [String: Data] = [:]
         for item in pasteboard.pasteboardItems ?? [] {
             var bucket: [String: Data] = [:]
             for type in item.types {
+                if privacyMarkerTypes.contains(type.rawValue) {
+                    // A marker means something by being present. Its bytes are kept
+                    // only when they are small enough to be a flag rather than content.
+                    let data = item.data(forType: type) ?? Data()
+                    markers[type.rawValue] = data.count <= maximumPrivacyMarkerBytes
+                        ? data : Data()
+                    continue
+                }
                 guard ClipPasteboardTypePolicy.isAllowListedIdentifier(type.rawValue) else {
                     continue
                 }
@@ -334,7 +369,9 @@ enum Paster {
             }
             if !bucket.isEmpty { payload.append(bucket) }
         }
-        return PasteboardSnapshot(payload: payload, changeCount: pasteboard.changeCount)
+        return PasteboardSnapshot(
+            payload: payload, changeCount: pasteboard.changeCount, privacyMarkers: markers
+        )
     }
 
     /// Restores only if nobody has touched the pasteboard since our paste landed. The
@@ -353,7 +390,10 @@ enum Paster {
             pasteboard.clearContents()
             return .restored(changeCount: pasteboard.changeCount)
         }
-        switch place(snapshot.payload, plainTextOnly: false, to: pasteboard) {
+        let written = prepare(snapshot.payload, as: .original).flatMap {
+            write($0.output, privacyMarkers: snapshot.privacyMarkers, to: pasteboard)
+        }
+        switch written {
         case .success(let placement): return .restored(changeCount: placement.changeCount)
         case .failure(let failure): return .failed(failure)
         }

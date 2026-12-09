@@ -66,6 +66,29 @@ final class PasterTests: XCTestCase {
         XCTAssertEqual(pasteboard.string(forType: .string), "user copied this")
     }
 
+    func testRestoreKeepsTheConcealedMarkerAPasswordManagerSet() throws {
+        let concealed = NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType")
+        pasteboard.declareTypes([.string, concealed], owner: nil)
+        pasteboard.setString("hunter2", forType: .string)
+        pasteboard.setData(Data(), forType: concealed)
+        let snapshot = Paster.snapshot(pasteboard)
+        // The marker is not content: it must not be pasteable as a representation.
+        XCTAssertNil(snapshot.payload.first?[concealed.rawValue])
+
+        let payload: ClipPayload = [[NSPasteboard.PasteboardType.string.rawValue: Data("pasted".utf8)]]
+        let placed = try XCTUnwrap(try? Paster.place(payload, plainTextOnly: false, to: pasteboard).get())
+        XCTAssertFalse(pasteboard.types?.contains(concealed) ?? false)
+
+        let result = Paster.restore(snapshot, ifUnchangedSince: placed.changeCount, to: pasteboard)
+
+        guard case .restored = result else { return XCTFail("expected restore, got \(result)") }
+        XCTAssertEqual(pasteboard.string(forType: .string), "hunter2")
+        XCTAssertTrue(
+            pasteboard.types?.contains(concealed) ?? false,
+            "a restored secret must still tell other clipboard tools not to record it"
+        )
+    }
+
     func testRestoreCASRestoresWhenPasteboardIsStillOurs() throws {
         pasteboard.setString("original", forType: .string)
         let snapshot = Paster.snapshot(pasteboard)
