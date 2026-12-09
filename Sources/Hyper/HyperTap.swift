@@ -518,7 +518,15 @@ final class HyperTap {
 
             if !foreign {
                 if type == .keyDown {
-                    heldKeys[key] = CFAbsoluteTimeGetCurrent()
+                    // The time of the *press*. An auto-repeat is not one: stamping it
+                    // made a key held for seconds look, to `adoptRacingChord`, like a
+                    // key that went down a few milliseconds before the hyper key. A
+                    // repeat whose press was never seen is recorded as held, but old.
+                    if !isAutorepeat {
+                        heldKeys[key] = CFAbsoluteTimeGetCurrent()
+                    } else if heldKeys[key] == nil {
+                        heldKeys[key] = 0
+                    }
                 } else {
                     heldKeys[key] = nil
                 }
@@ -528,14 +536,20 @@ final class HyperTap {
                 usedDuringHold = true
                 if let target = config.bindings[key] {
                     if type == .keyDown {
-                        // Auto-repeat of a press already handled is eaten silently. A
-                        // *fresh* press is dispatched even if the key is still listed:
+                        // An auto-repeat is never a request. Listed, it repeats a press
+                        // already handled. Unlisted, its press reached the application
+                        // before the hold began — someone holding J to scroll who then
+                        // touched Caps Lock, or a racing chord `adoptRacingChord` has
+                        // already run — and dispatching it switched applications under
+                        // them, or ran the binding a second time and hid what the first
+                        // had just opened. Eaten without being listed, so the release
+                        // still reaches the application that saw the press.
+                        if isAutorepeat { return nil }
+                        // A *fresh* press is dispatched even if the key is still listed:
                         // that entry is a release that never arrived.
-                        if !swallowedKeys.contains(key) || !isAutorepeat {
-                            swallowedKeys.insert(key)
-                            log.info("hyper+\(Keys.name(for: key), privacy: .public) -> \(target.description, privacy: .public)")
-                            dispatch(target, key: key, config: config)
-                        }
+                        swallowedKeys.insert(key)
+                        log.info("hyper+\(Keys.name(for: key), privacy: .public) -> \(target.description, privacy: .public)")
+                        dispatch(target, key: key, config: config)
                         return nil
                     }
                     // A hold-to-peek chord ends when either half of the chord is

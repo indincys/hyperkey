@@ -88,7 +88,19 @@ enum HIDRemapper {
             log.info("apply skipped: the mapping is being restored for shutdown")
             return false
         }
-        captureBaseline()
+        guard captureBaseline() else {
+            // Writing our one entry over a list we could not read would delete every
+            // mapping some other tool had set, with no record of what they were.
+            log.error("hidutil --get failed; not applying over an unread UserKeyMapping")
+            // Nothing else would bring the mapping up until the next wake or plug-in.
+            // Bounded, so a `hidutil` that is simply gone is not asked forever.
+            if baselineReadRetries < 5 {
+                baselineReadRetries += 1
+                scheduleReapply(delay: 2)
+            }
+            return false
+        }
+        baselineReadRetries = 0
         let entries = foreignMappings + [Mapping(src: capsLockUsage, dst: currentDestination)]
         guard write(entries) else {
             log.error("hidutil --set failed")
@@ -194,7 +206,7 @@ enum HIDRemapper {
     }
 
     static func isApplied() -> Bool {
-        currentMappings().contains { $0.src == capsLockUsage && $0.dst == currentDestination }
+        (currentMappings() ?? []).contains { $0.src == capsLockUsage && $0.dst == currentDestination }
     }
 
     // MARK: - Recording window
@@ -257,16 +269,28 @@ enum HIDRemapper {
         log.info("recording window closed: caps lock is F19 again")
     }
 
+    /// Accessed only on `queue`.
+    private static var baselineReadRetries = 0
+
     /// Records what was already mapped, so we neither clobber it now nor delete it on exit.
-    private static func captureBaseline() {
+    ///
+    /// Returns false, and stays uncaptured, when the list could not be read. A failed
+    /// read used to count as an empty list: the baseline was recorded as "nothing", the
+    /// next `apply` wrote over whatever was really there, and quitting "restored" the
+    /// same nothing — the exact absent-versus-empty confusion `writeBaseline` guards
+    /// against, one step upstream of the guard. The next `apply` tries again.
+    @discardableResult
+    private static func captureBaseline() -> Bool {
         dispatchPrecondition(condition: .onQueue(queue))
-        guard !baselineCaptured else { return }
+        guard !baselineCaptured else { return true }
+        guard let existing = currentMappings() else { return false }
         baselineCaptured = true
-        foreignMappings = currentMappings().filter { $0.src != capsLockUsage }
+        foreignMappings = existing.filter { $0.src != capsLockUsage }
         publishedBaseline.withLock { $0 = foreignMappings }
         if !foreignMappings.isEmpty {
             log.info("preserving \(foreignMappings.count) pre-existing key mapping(s)")
         }
+        return true
     }
 
     /// Reapply when a keyboard is plugged in or the machine wakes. Debounced, because
@@ -335,8 +359,9 @@ enum HIDRemapper {
         return runHIDUtil(["property", "--set", json]) != nil
     }
 
-    private static func currentMappings() -> [Mapping] {
-        guard let output = runHIDUtil(["property", "--get", "UserKeyMapping"]) else { return [] }
+    /// `nil` when `hidutil` could not be asked — which is not the same answer as "none".
+    private static func currentMappings() -> [Mapping]? {
+        guard let output = runHIDUtil(["property", "--get", "UserKeyMapping"]) else { return nil }
         // hidutil prints a CoreFoundation description: one brace-delimited dictionary
         // per mapping, values either decimal or hex depending on the OS build.
         return output.components(separatedBy: "}").compactMap { chunk in
