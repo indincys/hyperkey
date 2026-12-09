@@ -244,6 +244,24 @@ final class ClipCaptureTests: XCTestCase {
         XCTAssertNil(result.payload.first?["org.nspasteboard.ConcealedType"])
     }
 
+    func testRustDeskFilePlaceholderIsSkipped() {
+        let pasteboard = makePasteboard {
+            $0.setString("file:///tmp/.rustdesk_placeholder", forType: .fileURL)
+            $0.setData(Data([1]), forType: NSPasteboard.PasteboardType("com.rustdesk.file-url-owner"))
+        }
+        XCTAssertEqual(
+            ignoredReason(pasteboard, options: ClipCapture.Options()), "remote placeholder"
+        )
+    }
+
+    func testOrdinaryContentSyncedByRustDeskIsStillRecorded() {
+        let pasteboard = makePasteboard {
+            $0.setString("copied on the far side", forType: .string)
+            $0.setData(Data([1]), forType: NSPasteboard.PasteboardType("dyn.com.rustdesk.owner"))
+        }
+        XCTAssertNil(ignoredReason(pasteboard, options: ClipCapture.Options()))
+    }
+
     func testTransientContentIsSkipped() {
         let pasteboard = makePasteboard {
             $0.setString("temporary", forType: .string)

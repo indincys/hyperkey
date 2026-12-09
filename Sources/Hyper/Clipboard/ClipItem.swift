@@ -663,6 +663,19 @@ enum ClipCapture {
         "com.apple.finder.noindex",
     ]
 
+    /// Types that mark a pasteboard as a stand-in for content that is not there yet.
+    ///
+    /// RustDesk's file clipboard is the case that prompted this: while a remote session
+    /// is open, a file copied on the far side replaces the local pasteboard with a
+    /// `.rustdesk_…` placeholder file tagged with this type, and the real bytes are
+    /// only fetched when Finder pastes it. Recorded, it is a history row that pastes a
+    /// dead file with RustDesk's name on it. Unlike the two sets above this is not a
+    /// privacy choice, so it is not behind a setting. (`dyn.com.rustdesk.owner`, which
+    /// tags the ordinary text and images RustDesk syncs, is real content and is kept.)
+    static let placeholderTypes: Set<String> = [
+        "com.rustdesk.file-url-owner",
+    ]
+
     /// Markers and app-private bookkeeping that should never be written back out.
     private static let excludedTypes: Set<String> = [
         "org.nspasteboard.ConcealedType",
@@ -762,6 +775,9 @@ enum ClipCapture {
         }
         if options.skipTransient, !allTypes.isDisjoint(with: transientTypes) {
             return .ignored("transient")
+        }
+        if !allTypes.isDisjoint(with: placeholderTypes) {
+            return .ignored("remote placeholder")
         }
 
         let offeredKind = classify(allTypes, payload: [])
