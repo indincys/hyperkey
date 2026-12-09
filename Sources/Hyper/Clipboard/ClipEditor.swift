@@ -124,6 +124,14 @@ final class ClipEditorController {
             guard let self, self.panel?.isKeyWindow == true else { return event }
             let command = event.modifierFlags.contains(.command)
             if event.keyCode == 53 {  // escape
+                // While an input method is composing, Escape is its key: it dismisses
+                // the candidate window. Taking it here closed the editor instead and
+                // threw away everything typed, for someone who only meant to back out
+                // of one pinyin candidate.
+                if let input = self.panel?.firstResponder as? NSTextInputClient,
+                   input.hasMarkedText() {
+                    return event
+                }
                 self.finish(.cancelled)
                 return nil
             }

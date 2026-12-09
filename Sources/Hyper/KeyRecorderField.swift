@@ -47,7 +47,18 @@ final class KeyRecorderView: NSView {
     }
 
     override func keyDown(with event: NSEvent) {
-        guard isRecording else { return super.keyDown(with: event) }
+        guard isRecording else {
+            // Space or Return arms the field, as on any button. Without this it could
+            // only be armed with the mouse, while its accessibility hint promised
+            // "press Space to start recording".
+            if Self.armingKeyCodes.contains(event.keyCode),
+               event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+                   .subtracting([.capsLock, .numericPad, .function]).isEmpty {
+                beginRecording()
+                return
+            }
+            return super.keyDown(with: event)
+        }
         let code = CGKeyCode(event.keyCode)
         // Escape backs out without changing anything — the standard shortcut-recorder
         // convention, and the only way to leave the field alone once it is armed.
@@ -57,6 +68,31 @@ final class KeyRecorderView: NSView {
         }
         onCapture?(Keys.name(for: code))
         endRecording()
+    }
+
+    /// Space, Return and keypad Enter.
+    private static let armingKeyCodes: Set<UInt16> = [49, 36, 76]
+
+    // MARK: - Keyboard focus and accessibility
+
+    // Visible when the field is reached with Tab, so there is something to see before
+    // Space is pressed. While recording, the accent border already says so.
+    override var focusRingMaskBounds: NSRect { isRecording ? .zero : bounds }
+
+    override func drawFocusRingMask() {
+        NSBezierPath(roundedRect: bounds.insetBy(dx: 1, dy: 1), xRadius: 6, yRadius: 6).fill()
+    }
+
+    override func isAccessibilityElement() -> Bool { true }
+    override func accessibilityRole() -> NSAccessibility.Role? { .button }
+    override func accessibilityValue() -> Any? {
+        isRecording ? "正在录制" : Keys.display(forName: keyName)
+    }
+
+    /// VoiceOver's "press" — the same thing a click does.
+    override func accessibilityPerformPress() -> Bool {
+        if isRecording { endRecording() } else { beginRecording() }
+        return true
     }
 
     /// Claims keys that the responder chain would otherwise route to a menu or button.

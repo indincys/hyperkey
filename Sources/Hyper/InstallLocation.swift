@@ -77,7 +77,20 @@ enum InstallLocation {
             guard alert.runModal() == .alertFirstButtonReturn else {
                 throw CocoaError(.userCancelled)
             }
-            try fileManager.removeItem(at: destination)
+            // Staged beside the destination and swapped in, never "delete, then copy":
+            // a copy that failed halfway — a full disk, a permission — used to leave
+            // /Applications with no Hyper at all, the working one already gone.
+            let staged = destination.deletingLastPathComponent()
+                .appendingPathComponent(".Hyper-\(UUID().uuidString).app")
+            do {
+                try fileManager.copyItem(at: source, to: staged)
+                _ = try fileManager.replaceItemAt(destination, withItemAt: staged)
+            } catch {
+                try? fileManager.removeItem(at: staged)
+                throw error
+            }
+            log.info("replaced the app in /Applications")
+            return
         }
 
         // Copy rather than move: the source may sit inside a git working tree, and
