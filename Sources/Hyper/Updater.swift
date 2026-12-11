@@ -290,7 +290,7 @@ final class Updater {
             fi
             # 这次重启是更新造成的，不是用户点开的：新版照旧回到后台，
             # 不把设置窗口摆到正在干活的人面前。
-            open "$OLD" --args \(shellQuote(LaunchIntent.backgroundArgument))
+            open -g "$OLD" --args \(shellQuote(LaunchIntent.backgroundArgument))
         fi
         rm -rf "$WORK"
         """

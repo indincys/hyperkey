@@ -1,3 +1,4 @@
+import Carbon
 import Foundation
 
 /// Why this process is running, as far as the system is willing to say.
@@ -9,9 +10,8 @@ import Foundation
 /// indistinguishable, from the inside, from an app that has simply died.
 ///
 /// macOS does say which. An ordinary launch — Finder, Spotlight, the Dock, `open` —
-/// arrives as a `kAEOpenApplication` Apple Event. The login item's launch is that same
-/// event with `kAELaunchedAsLogInItem` attached, which is precisely what that key exists
-/// for (it is documented as "probably shouldn't open up untitled documents").
+/// arrives as a `kAEOpenApplication` Apple Event. For a login-item launch, macOS can
+/// send that event with `keyAELaunchedAsLogInItem` as its launch property.
 enum LaunchIntent: Equatable, CustomStringConvertible {
     /// Somebody asked for the app, so it owes them a window.
     case user
@@ -36,18 +36,20 @@ enum LaunchIntent: Equatable, CustomStringConvertible {
     /// handed to.
     static let backgroundArgument = "--hyper-background-launch"
 
-    /// Pure, so every way a launch can happen is testable without launching anything.
-    ///
-    /// `isOpenApplicationEvent` is false when there is no open-application event at all,
-    /// which is how a process started directly by `launchd` arrives. Nobody clicked
-    /// anything in that case, so it is not a request for a window either.
-    static func classify(
-        isOpenApplicationEvent: Bool,
-        launchedAsLoginItem: Bool,
-        arguments: [String]
-    ) -> LaunchIntent {
-        if arguments.contains(backgroundArgument) { return .unattended }
-        guard isOpenApplicationEvent else { return .unattended }
-        return launchedAsLoginItem ? .unattended : .user
+    static func classify(event: NSAppleEventDescriptor?, arguments: [String]) -> LaunchIntent {
+        guard !arguments.contains(backgroundArgument),
+              event?.eventClass == kCoreEventClass,
+              event?.eventID == kAEOpenApplication,
+              !isLoginItemEvent(event)
+        else { return .unattended }
+        return .user
+    }
+
+    static func isLoginItemEvent(_ event: NSAppleEventDescriptor?) -> Bool {
+        guard let event, event.eventClass == kCoreEventClass else { return false }
+        if event.paramDescriptor(forKeyword: keyAEPropData)?.enumCodeValue == keyAELaunchedAsLogInItem {
+            return true
+        }
+        return event.paramDescriptor(forKeyword: keyAELaunchedAsLogInItem) != nil
     }
 }

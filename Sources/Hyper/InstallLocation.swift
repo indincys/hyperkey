@@ -103,9 +103,7 @@ enum InstallLocation {
     private static func relaunch(at destination: URL) {
         let configuration = NSWorkspace.OpenConfiguration()
         configuration.createsNewApplicationInstance = true
-        // Hyper's own relaunch, not the user's: the new copy should come up exactly as the
-        // old one was running — in the background, without a window nobody asked for.
-        configuration.arguments = [LaunchIntent.backgroundArgument]
+        // Continue the manual launch so first-run setup can open at the installed path.
         NSWorkspace.shared.openApplication(at: destination, configuration: configuration) { _, error in
             if let error {
                 log.error("relaunch failed: \(error.localizedDescription, privacy: .public)")
