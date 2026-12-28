@@ -158,27 +158,40 @@ enum ClipDropIntake {
         UTType.png.identifier, UTType.jpeg.identifier, UTType.heic.identifier,
         UTType.gif.identifier, UTType.tiff.identifier,
     ]
+    private static let imageTypeSet = Set(imageTypes)
+    private static let imageUTTypes: [UTType] = [.png, .jpeg, .heic, .gif, .tiff]
     private static let textTypes = [
         UTType.utf8PlainText.identifier, UTType.url.identifier, UTType.plainText.identifier,
     ]
+    private static let textTypeSet = Set(textTypes)
+    private static let textUTTypes: [UTType] = [.utf8PlainText, .url, .plainText]
 
     private static func family(forTypeIdentifiers identifiers: [String]) -> Family? {
-        func contains(_ expected: UTType) -> Bool {
-            identifiers.contains { raw in
-                guard let type = UTType(raw) else { return raw == expected.identifier }
-                return type == expected || type.conforms(to: expected)
+        if identifiers.contains(UTType.fileURL.identifier) { return .files }
+        var hasExactImage = false
+        var hasExactText = false
+        var unknownTypes: [UTType] = []
+        for raw in identifiers {
+            if imageTypeSet.contains(raw) {
+                hasExactImage = true
+            } else if textTypeSet.contains(raw) {
+                hasExactText = true
+            } else if let type = UTType(raw) {
+                if type == .fileURL || type.conforms(to: .fileURL) { return .files }
+                unknownTypes.append(type)
             }
         }
-        if contains(.fileURL) { return .files }
-        if identifiers.contains(where: { imageTypes.contains($0) })
-            || identifiers.contains(where: { raw in
-                guard let type = UTType(raw) else { return false }
-                return type.conforms(to: .image)
-                    && imageTypes.contains(where: { type.conforms(to: UTType($0) ?? .data) })
-            }) {
+        if hasExactImage || unknownTypes.contains(where: { type in
+            type.conforms(to: .image)
+                && imageUTTypes.contains(where: { type.conforms(to: $0) })
+        }) {
             return .images
         }
-        if contains(.utf8PlainText) || contains(.url) || contains(.plainText) { return .text }
+        if hasExactText || unknownTypes.contains(where: { type in
+            textUTTypes.contains(where: { type == $0 || type.conforms(to: $0) })
+        }) {
+            return .text
+        }
         return nil
     }
 
@@ -201,6 +214,10 @@ enum ClipDropIntake {
     }
 
     private final class ReadCoordinator {
+        /// Caps concurrent full-frame image rasterization + PNG synthesis across drops
+        /// so a multi-image drop cannot spike memory with 8× concurrent large bitmaps.
+        private static let imageDecodeSemaphore = DispatchSemaphore(value: 2)
+
         private let plans: [LoadPlan]
         private let family: Family
         private let limits: Limits
@@ -212,6 +229,8 @@ enum ClipDropIntake {
         private var activeCount = 0
         private var completedIndices = Set<Int>()
         private var progresses: [Int: Progress] = [:]
+        private var timeoutWorkItem: DispatchWorkItem?
+        private var activeSelf: ReadCoordinator?
         private var totalBytes = 0
         private var finished = false
 
@@ -224,18 +243,31 @@ enum ClipDropIntake {
         }
 
         func start() {
-            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + limits.timeout) {
-                [self] in
-                finishFailure(reason: "drop provider deadline exceeded")
+            let timeoutWork = DispatchWorkItem { [weak self] in
+                self?.finishFailure(reason: "drop provider deadline exceeded")
             }
+            lock.lock()
+            activeSelf = self
+            timeoutWorkItem = timeoutWork
+            lock.unlock()
+            DispatchQueue.global(qos: .userInitiated).asyncAfter(
+                deadline: .now() + limits.timeout, execute: timeoutWork
+            )
             pump()
+        }
+
+        private func isFinished() -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return finished
         }
 
         private func pump() {
             var launches: [LoadPlan] = []
             lock.lock()
             if !finished {
-                let concurrency = min(limits.maximumConcurrentLoads, limits.maximumProviderCount)
+                let baseConcurrency = min(limits.maximumConcurrentLoads, limits.maximumProviderCount)
+                let concurrency = family == .images ? min(baseConcurrency, 2) : baseConcurrency
                 while activeCount < concurrency, nextPlan < plans.count {
                     launches.append(plans[nextPlan])
                     nextPlan += 1
@@ -246,8 +278,8 @@ enum ClipDropIntake {
 
             for plan in launches {
                 let progress = plan.provider.loadDataRepresentation(forTypeIdentifier: plan.type) {
-                    [self] data, error in
-                    receive(data: data, error: error, for: plan)
+                    [weak self] data, error in
+                    self?.receive(data: data, error: error, for: plan)
                 }
                 track(progress: progress, for: plan.index)
             }
@@ -265,11 +297,30 @@ enum ClipDropIntake {
         }
 
         private func receive(data: Data?, error: Error?, for plan: LoadPlan) {
+            guard !isFinished() else { return }
             guard let data, !data.isEmpty,
-                  data.count <= limits.maximumItemBytes,
-                  let decoded = Self.decode(data, for: plan, limits: limits),
-                  decoded.retainedBytes <= limits.maximumItemBytes
+                  data.count <= limits.maximumItemBytes
             else {
+                finishFailure(
+                    reason: "drop item rejected: \(error?.localizedDescription ?? "invalid or oversized data")"
+                )
+                return
+            }
+
+            let decoded: DecodedValue?
+            if plan.family == .images {
+                Self.imageDecodeSemaphore.wait()
+                defer { Self.imageDecodeSemaphore.signal() }
+                guard !isFinished() else { return }
+                decoded = autoreleasepool {
+                    Self.decode(data, for: plan, limits: limits)
+                }
+            } else {
+                decoded = autoreleasepool {
+                    Self.decode(data, for: plan, limits: limits)
+                }
+            }
+            guard let decoded, decoded.retainedBytes <= limits.maximumItemBytes else {
                 finishFailure(
                     reason: "drop item rejected: \(error?.localizedDescription ?? "invalid or oversized data")"
                 )
@@ -279,6 +330,7 @@ enum ClipDropIntake {
             var shouldPump = false
             var success: (ClipPayload, ClipKind)?
             var cancelled: [Progress] = []
+            var timeoutToCancel: DispatchWorkItem?
             lock.lock()
             guard !finished, !completedIndices.contains(plan.index) else {
                 lock.unlock()
@@ -290,9 +342,14 @@ enum ClipDropIntake {
 
             guard totalBytes <= limits.maximumTotalBytes - decoded.retainedBytes else {
                 finished = true
+                timeoutToCancel = timeoutWorkItem
+                timeoutWorkItem = nil
                 cancelled = Array(progresses.values)
                 progresses.removeAll()
+                slots.removeAll()
+                activeSelf = nil
                 lock.unlock()
+                timeoutToCancel?.cancel()
                 cancelled.forEach { $0.cancel() }
                 finishCompletion(nil)
                 return
@@ -303,11 +360,17 @@ enum ClipDropIntake {
             if completedIndices.count == plans.count {
                 finished = true
                 success = resultLocked()
+                timeoutToCancel = timeoutWorkItem
+                timeoutWorkItem = nil
+                progresses.removeAll()
+                slots.removeAll()
+                activeSelf = nil
             } else {
                 shouldPump = true
             }
             lock.unlock()
 
+            timeoutToCancel?.cancel()
             if let success { finishCompletion(success) }
             if shouldPump { pump() }
         }
@@ -379,15 +442,21 @@ enum ClipDropIntake {
 
         private func finishFailure(reason: String) {
             var cancelled: [Progress] = []
+            var timeoutToCancel: DispatchWorkItem?
             lock.lock()
             guard !finished else {
                 lock.unlock()
                 return
             }
             finished = true
+            timeoutToCancel = timeoutWorkItem
+            timeoutWorkItem = nil
             cancelled = Array(progresses.values)
             progresses.removeAll()
+            slots.removeAll()
+            activeSelf = nil
             lock.unlock()
+            timeoutToCancel?.cancel()
             cancelled.forEach { $0.cancel() }
             ClipDropIntake.log.error("\(reason, privacy: .public)")
             finishCompletion(nil)

@@ -137,87 +137,223 @@ enum SensitiveClipboardPolicy {
         "-----BEGIN OPENSSH PRIVATE KEY-----",
         "-----BEGIN PGP PRIVATE KEY BLOCK-----",
     ]
+    private static let beginMarkerUpperUTF8: [UInt8] = Array("-----BEGIN ".utf8)
+    private static let privateKeyHeaderUpperUTF8: [[UInt8]] = privateKeyHeaders.map {
+        Array($0.utf8)
+    }
+    /// OTP messages are short verification texts/SMS/emails, never multi-MB code dumps or logs.
+    private static let maximumOTPScanUTF8Bytes = 16 * 1024
+
+    private static let whitespaceAndNewlineSet = CharacterSet.whitespacesAndNewlines
+    private static let lowercaseSet = CharacterSet.lowercaseLetters
+    private static let uppercaseSet = CharacterSet.uppercaseLetters
+    private static let digitSet = CharacterSet.decimalDigits
+    private static let symbolSet = CharacterSet.alphanumerics.inverted
+        .subtracting(.whitespacesAndNewlines)
+
+    private static let structuredSchemes: Set<String> = ["http", "https", "ftp", "file", "ssh"]
+    private static let structuredKeywords = ["version", "build", "release"]
+    private static let commandPrefixes = [
+        "$ ", "sudo ", "git ", "swift ", "npm ", "pnpm ", "yarn ", "cargo ",
+        "python ", "python3 ", "ruby ", "make ", "xcodebuild ",
+    ]
 
     static func classify(offeredTypes: Set<String>, text: String?) -> ClipSensitivity? {
         if !offeredTypes.isDisjoint(with: ClipCapture.concealedTypes) { return .concealed }
         if !offeredTypes.isDisjoint(with: ClipCapture.transientTypes) { return .transient }
         guard let text else { return nil }
-        let candidate = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let candidate = trimmedSubstring(text)
         guard !candidate.isEmpty else { return nil }
 
-        let uppercase = candidate.uppercased()
-        if privateKeyHeaders.contains(where: uppercase.contains) { return .privateKey }
+        if containsPrivateKeyHeader(in: candidate) {
+            return .privateKey
+        }
 
-        if isStrictOneTimeCode(candidate) {
+        if isStrictOneTimeCode(in: text, candidate: candidate) {
             return .oneTimeCode
         }
 
-        if looksLikeStructuredNonSecret(candidate) { return nil }
-
         // Deliberately high precision: ordinary tokens, UUIDs, prose and numeric values
-        // must not silently acquire a destructive retention rule.
-        if candidate.count >= 8, candidate.count <= 128,
-           candidate.rangeOfCharacter(from: .whitespacesAndNewlines) == nil {
-            let hasLower = candidate.rangeOfCharacter(from: .lowercaseLetters) != nil
-            let hasUpper = candidate.rangeOfCharacter(from: .uppercaseLetters) != nil
-            let hasDigit = candidate.rangeOfCharacter(from: .decimalDigits) != nil
-            let symbolSet = CharacterSet.alphanumerics.inverted
-                .subtracting(.whitespacesAndNewlines)
-            let hasSymbol = candidate.rangeOfCharacter(from: symbolSet) != nil
-            if hasLower, hasUpper, hasDigit, hasSymbol { return .password }
-        }
-        return nil
+        // must not silently acquire a destructive retention rule. Check the bounded
+        // 8...128 non-whitespace 4-class shape BEFORE running URL/regex heuristics so
+        // multi-MB documents and ordinary prose never pay for structured-string checks.
+        guard looksLikeHighEntropyPassword(candidate) else { return nil }
+        if looksLikeStructuredNonSecret(candidate) { return nil }
+        return .password
     }
 
-    private static func isStrictOneTimeCode(_ candidate: String) -> Bool {
-        let fullRange = NSRange(candidate.startIndex..<candidate.endIndex, in: candidate)
-        for keyword in otpKeywordExpression.matches(in: candidate, range: fullRange) {
-            guard let suffixStart = Range(keyword.range, in: candidate)?.upperBound else {
-                continue
+    private static func trimmedSubstring(_ text: String) -> Substring {
+        let scalars = text.unicodeScalars
+        guard let first = scalars.firstIndex(where: { !whitespaceAndNewlineSet.contains($0) }),
+              let last = scalars.lastIndex(where: { !whitespaceAndNewlineSet.contains($0) })
+        else {
+            return text[text.endIndex..<text.endIndex]
+        }
+        return text[first..<scalars.index(after: last)]
+    }
+
+    @inline(__always)
+    private static func asciiUpper(_ byte: UInt8) -> UInt8 {
+        (byte >= 0x61 && byte <= 0x7A) ? (byte &- 32) : byte
+    }
+
+    private static func containsPrivateKeyHeader(in candidate: Substring) -> Bool {
+        let utf8 = candidate.utf8
+        let markerCount = beginMarkerUpperUTF8.count
+        guard utf8.count >= markerCount else { return false }
+
+        if let matched = utf8.withContiguousStorageIfAvailable({ buffer -> Bool in
+            containsPrivateKeyHeader(in: buffer)
+        }) {
+            return matched
+        }
+
+        let marker = beginMarkerUpperUTF8
+        var index = utf8.startIndex
+        var remaining = utf8.count
+        while remaining >= markerCount {
+            if utf8[index] == 0x2D {
+                var cursor = index
+                var matchedMarker = true
+                for expected in marker {
+                    if asciiUpper(utf8[cursor]) != expected {
+                        matchedMarker = false
+                        break
+                    }
+                    cursor = utf8.index(after: cursor)
+                }
+                if matchedMarker {
+                    for header in privateKeyHeaderUpperUTF8 where remaining >= header.count {
+                        var headerCursor = cursor
+                        var matchedHeader = true
+                        for expected in header.dropFirst(markerCount) {
+                            if asciiUpper(utf8[headerCursor]) != expected {
+                                matchedHeader = false
+                                break
+                            }
+                            headerCursor = utf8.index(after: headerCursor)
+                        }
+                        if matchedHeader { return true }
+                    }
+                }
             }
-            let suffix = String(candidate[suffixStart...])
-            let suffixRange = NSRange(suffix.startIndex..<suffix.endIndex, in: suffix)
-            if otpDigitsExpression.firstMatch(in: suffix, range: suffixRange) != nil {
-                return true
-            }
+            index = utf8.index(after: index)
+            remaining -= 1
         }
         return false
     }
 
-    private static func looksLikeStructuredNonSecret(_ candidate: String) -> Bool {
-        let fullRange = NSRange(candidate.startIndex..<candidate.endIndex, in: candidate)
-        if let url = URL(string: candidate),
+    private static func containsPrivateKeyHeader(in buffer: UnsafeBufferPointer<UInt8>) -> Bool {
+        let count = buffer.count
+        let marker = beginMarkerUpperUTF8
+        let markerCount = marker.count
+        guard count >= markerCount else { return false }
+
+        let limit = count - markerCount
+        var i = 0
+        while i <= limit {
+            if buffer[i] != 0x2D {
+                i &+= 1
+                continue
+            }
+            var j = 1
+            while j < markerCount, asciiUpper(buffer[i &+ j]) == marker[j] {
+                j &+= 1
+            }
+            if j == markerCount {
+                let remaining = count - i
+                for header in privateKeyHeaderUpperUTF8 where remaining >= header.count {
+                    var k = markerCount
+                    while k < header.count, asciiUpper(buffer[i &+ k]) == header[k] {
+                        k &+= 1
+                    }
+                    if k == header.count { return true }
+                }
+            }
+            i &+= 1
+        }
+        return false
+    }
+
+    private static func looksLikeHighEntropyPassword(_ candidate: Substring) -> Bool {
+        guard candidate.utf8.count >= 8 else { return false }
+        var charCount = 0
+        for _ in candidate {
+            charCount += 1
+            if charCount > 128 { return false }
+        }
+        guard charCount >= 8 else { return false }
+
+        var hasLower = false
+        var hasUpper = false
+        var hasDigit = false
+        var hasSymbol = false
+        for scalar in candidate.unicodeScalars {
+            if whitespaceAndNewlineSet.contains(scalar) { return false }
+            if !hasLower, lowercaseSet.contains(scalar) { hasLower = true }
+            if !hasUpper, uppercaseSet.contains(scalar) { hasUpper = true }
+            if !hasDigit, digitSet.contains(scalar) { hasDigit = true }
+            if !hasSymbol, symbolSet.contains(scalar) { hasSymbol = true }
+        }
+        return hasLower && hasUpper && hasDigit && hasSymbol
+    }
+
+    private static func isStrictOneTimeCode(in text: String, candidate: Substring) -> Bool {
+        guard candidate.utf8.count <= maximumOTPScanUTF8Bytes else { return false }
+        let nsText = text as NSString
+        let candidateRange = NSRange(candidate.startIndex..<candidate.endIndex, in: text)
+        let candidateEnd = candidateRange.location + candidateRange.length
+        var matched = false
+        otpKeywordExpression.enumerateMatches(in: text, range: candidateRange) { match, _, stop in
+            guard let match else { return }
+            let upperBound = match.range.location + match.range.length
+            let remaining = candidateEnd - upperBound
+            guard remaining >= 4 else { return }
+            let sliceLength = min(24, remaining)
+            let suffix = nsText.substring(
+                with: NSRange(location: upperBound, length: sliceLength)
+            )
+            if otpDigitsExpression.firstMatch(
+                in: suffix, range: NSRange(location: 0, length: suffix.utf16.count)
+            ) != nil {
+                matched = true
+                stop.pointee = true
+            }
+        }
+        return matched
+    }
+
+    private static func looksLikeStructuredNonSecret(_ candidate: Substring) -> Bool {
+        let value = String(candidate)
+        let fullRange = NSRange(value.startIndex..<value.endIndex, in: value)
+        if let url = URL(string: value),
            let scheme = url.scheme?.lowercased(),
-           ["http", "https", "ftp", "file", "ssh"].contains(scheme) {
+           structuredSchemes.contains(scheme) {
             return true
         }
-        if hostOrHostPathExpression.firstMatch(in: candidate, range: fullRange) != nil {
+        if hostOrHostPathExpression.firstMatch(in: value, range: fullRange) != nil {
             return true
         }
-        if assignmentExpression.firstMatch(in: candidate, range: fullRange) != nil {
+        if assignmentExpression.firstMatch(in: value, range: fullRange) != nil {
             return true
         }
 
-        let lower = candidate.lowercased()
+        let lower = value.lowercased()
         if lower.hasPrefix("/") || lower.hasPrefix("~/") || lower.hasPrefix("./")
             || lower.hasPrefix("../") {
             return true
         }
-        if candidate.count >= 3 {
-            let characters = Array(candidate.prefix(3))
+        if value.count >= 3 {
+            let characters = Array(value.prefix(3))
             if characters[0].isLetter, characters[1] == ":",
                characters[2] == "\\" || characters[2] == "/" {
                 return true
             }
         }
-        if ["version", "build", "release"].contains(where: lower.contains),
-           candidate.rangeOfCharacter(from: .decimalDigits) != nil {
+        if structuredKeywords.contains(where: lower.contains),
+           value.rangeOfCharacter(from: digitSet) != nil {
             return true
         }
-        let commandPrefixes = [
-            "$ ", "sudo ", "git ", "swift ", "npm ", "pnpm ", "yarn ", "cargo ",
-            "python ", "python3 ", "ruby ", "make ", "xcodebuild ",
-        ]
         return commandPrefixes.contains(where: lower.hasPrefix)
     }
 

@@ -125,6 +125,7 @@ final class ClipboardCaptureWorker {
     private struct ActiveJob {
         let job: Job
         var began: TimeInterval?
+        var timeoutWorkItem: DispatchWorkItem?
         var providerReturned = false
         var resultDelivered = false
         var completionAcknowledged = false
@@ -150,7 +151,9 @@ final class ClipboardCaptureWorker {
     ) {
         self.timeout = max(0, timeout)
         self.queue = queue ?? DispatchQueue(
-            label: "dev.hyper.clipboard.capture-provider", qos: .userInitiated
+            label: "dev.hyper.clipboard.capture-provider",
+            qos: .userInitiated,
+            autoreleaseFrequency: .workItem
         )
         self.reader = reader
     }
@@ -201,9 +204,12 @@ final class ClipboardCaptureWorker {
     /// provider can be cancelled. The one physical reader remains the circuit breaker;
     /// a later submission becomes the sole pending job and starts after it returns.
     func cancelAll() {
+        var timeoutToCancel: DispatchWorkItem?
         lock.lock()
         pending = nil
         if var current = active {
+            timeoutToCancel = current.timeoutWorkItem
+            current.timeoutWorkItem = nil
             current.cancelled = true
             current.completionAcknowledged = true
             active = current
@@ -212,6 +218,7 @@ final class ClipboardCaptureWorker {
             }
         }
         lock.unlock()
+        timeoutToCancel?.cancel()
     }
 
     private func enqueue(_ job: Job) {
@@ -234,18 +241,24 @@ final class ClipboardCaptureWorker {
         }
         let began = ProcessInfo.processInfo.systemUptime
         current.began = began
+        let timeoutWork = DispatchWorkItem { [weak self] in
+            self?.deadlineReached(for: job.id)
+        }
+        current.timeoutWorkItem = timeoutWork
         active = current
         lock.unlock()
 
-        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + timeout) {
-            [weak self] in self?.deadlineReached(for: job.id)
+        if !timeoutWork.isCancelled {
+            DispatchQueue.global(qos: .userInitiated).asyncAfter(
+                deadline: .now() + timeout, execute: timeoutWork
+            )
         }
 
         guard job.pasteboard.changeCount == job.expectedChangeCount else {
             providerReturned(.stale, job: job)
             return
         }
-        let outcome = reader(job.pasteboard, job.options)
+        let outcome = autoreleasepool { reader(job.pasteboard, job.options) }
         let elapsed = ProcessInfo.processInfo.systemUptime - began
         guard job.pasteboard.changeCount == job.expectedChangeCount else {
             providerReturned(.stale, job: job)
@@ -260,6 +273,7 @@ final class ClipboardCaptureWorker {
         if var current = active, current.job.id == id,
            !current.cancelled, !current.providerReturned, !current.resultDelivered,
            let began = current.began {
+            current.timeoutWorkItem = nil
             current.timedOut = true
             current.resultDelivered = true
             active = current
@@ -280,11 +294,14 @@ final class ClipboardCaptureWorker {
     private func providerReturned(_ result: Result, job: Job) {
         var delivery: (Job, Result)?
         var next: Job?
+        var timeoutToCancel: DispatchWorkItem?
         lock.lock()
         guard var current = active, current.job.id == job.id else {
             lock.unlock()
             return
         }
+        timeoutToCancel = current.timeoutWorkItem
+        current.timeoutWorkItem = nil
         current.providerReturned = true
         if current.cancelled {
             current.completionAcknowledged = true
@@ -296,6 +313,7 @@ final class ClipboardCaptureWorker {
         next = promoteIfFinishedLocked()
         lock.unlock()
 
+        timeoutToCancel?.cancel()
         if let delivery {
             delivery.0.completion(delivery.1) { [weak self] in
                 self?.acknowledge(delivery.0.id)
@@ -375,23 +393,41 @@ final class ClipboardManager {
     private let pasteEnvironment: PasteEnvironment
     private let drainStore: (TimeInterval) -> Bool
     private let now: () -> Date
-    private lazy var panel: ClipboardPanelController = {
+    private var panelStorage: ClipboardPanelController?
+    private var panelIfLoaded: ClipboardPanelController? { panelStorage }
+    private var panel: ClipboardPanelController {
+        if let panelStorage { return panelStorage }
         let controller = ClipboardPanelController(manager: self)
         // The panel closes itself along paths the manager never sees — Escape, a
         // completed paste, losing key — and until now only the monitor's 1.5s sampling
         // noticed. Weak on purpose: this manager owns the controller.
         controller.didHide = { [weak self] in self?.monitor.setPanelVisible(false) }
+        panelStorage = controller
         return controller
-    }()
+    }
 
     private(set) var settings: ClipboardSettings
     private var started = false
     private var applicationEnabled = true
     private var shutdownResult: ClipboardShutdownDrainResult?
     private var privacyTimer: Timer?
-    private var systemSuspended = false
+    private var isAsleep = false
+    private var isScreenLocked = false
+    private var systemSuspended: Bool { isAsleep || isScreenLocked }
+    private var workspaceObservers: [NSObjectProtocol] = []
+    private var distributedObservers: [NSObjectProtocol] = []
     private var observedCaptureRunning: Bool?
     private var publishedPauseState: ClipboardPauseState?
+    private var collectGeneration: UInt64 = 0
+
+    private struct PendingDrop {
+        let payload: ClipPayload
+        let kind: ClipKind
+        let maxItemBytes: Int
+        let session: ClipboardCaptureSession
+    }
+    private var pendingDrops: [PendingDrop] = []
+    private var dropInFlight = false
 
     /// Retention used to be enforced every time the panel opened, which put an O(n)
     /// walk on the one path that has to feel instant. `insert` already sweeps after
@@ -426,9 +462,7 @@ final class ClipboardManager {
         // makes the menu bar count a lie and `Hyper + V` a dead key.
         store.onEvicted = { [weak self] ids in
             guard let self else { return }
-            let before = self.queue.count
-            for id in ids { self.queue.remove(id) }
-            guard self.queue.count != before else { return }
+            guard self.queue.remove(contentsOf: Set(ids)) else { return }
             NotificationCenter.default.post(name: Self.queueChanged, object: nil)
         }
         // The full-text index arrives a moment after launch. If the panel happens to be
@@ -442,7 +476,10 @@ final class ClipboardManager {
     }
 
     deinit {
+        collectGeneration &+= 1
+        clearPendingRestore()
         captureSession.cancel()
+        removeSystemObservers()
         monitor.onChange = nil
         monitor.stop()
         captureWorker.cancelAll()
@@ -477,27 +514,20 @@ final class ClipboardManager {
             self.queue.prune(against: Set(self.store.records.map(\.id)))
             NotificationCenter.default.post(name: Self.historyChanged, object: nil)
             NotificationCenter.default.post(name: Self.queueChanged, object: nil)
-            // Build the window while nothing is waiting for it, so the first
-            // `Hyper+Space` of a session is not also the one that pays for an NSPanel,
-            // a hosting view and SwiftUI resolving the whole tree. Deferred to a fresh
-            // main-thread turn so it lands after the load's own work has settled rather
-            // than lengthening it.
-            //
-            // `prewarm()` is construction only: it never calls `panelWillShow()`, so
-            // nothing is reset, the first-run card is not marked shown, and the window
-            // is never ordered front or made key.
-            DispatchQueue.main.async { [weak self] in
-                guard let self, self.started else { return }
-                self.panel.prewarm()
-            }
         }
         log.info("clipboard feature started")
     }
 
     func stop() {
+        clearPendingRestore()
         guard started else { return }
         started = false
+        collectGeneration &+= 1
         captureSession.cancel()
+        pendingDrops.removeAll()
+        removeSystemObservers()
+        isAsleep = false
+        isScreenLocked = false
         monitor.stop()
         observedCaptureRunning = nil
         captureWorker.cancelAll()
@@ -505,7 +535,7 @@ final class ClipboardManager {
         sweepTimer = nil
         privacyTimer?.invalidate()
         privacyTimer = nil
-        panel.hide()
+        panelIfLoaded?.hide()
         store.flushNow()
         queue.flushNow()
         log.info("clipboard feature stopped")
@@ -523,7 +553,11 @@ final class ClipboardManager {
         if let shutdownResult { return shutdownResult }
 
         started = false
+        collectGeneration &+= 1
+        clearPendingRestore()
         captureSession.cancel()
+        pendingDrops.removeAll()
+        removeSystemObservers()
         monitor.stop()
         monitor.onChange = nil
         observedCaptureRunning = nil
@@ -645,6 +679,7 @@ final class ClipboardManager {
                 monitor.acceptCurrentAsSeen()
                 monitor.start()
             } else {
+                collectGeneration &+= 1
                 monitor.stop()
             }
             observedCaptureRunning = shouldRunCapture
@@ -681,6 +716,7 @@ final class ClipboardManager {
         let timer = Timer(timeInterval: interval, repeats: false) { [weak self] _ in
             self?.refreshPrivacyState()
         }
+        timer.tolerance = min(5.0, max(0.1, interval * 0.05))
         RunLoop.main.add(timer, forMode: .common)
         privacyTimer = timer
     }
@@ -707,38 +743,70 @@ final class ClipboardManager {
         // Privacy lifecycle deletion has no undo window: retaining plaintext for a
         // convenience action would make the visible expiry claim false.
         store.commitPendingDeletion()
-        for record in removed { queue.remove(record.id) }
+        let queueChanged = queue.remove(contentsOf: Set(removed.map(\.id)))
         NotificationCenter.default.post(name: Self.historyChanged, object: nil)
-        NotificationCenter.default.post(name: Self.queueChanged, object: nil)
+        if queueChanged {
+            NotificationCenter.default.post(name: Self.queueChanged, object: nil)
+        }
         log.info("permanently deleted \(removed.count) expired/consumed sensitive entries")
     }
 
     private func observeSystem() {
+        guard workspaceObservers.isEmpty, distributedObservers.isEmpty else { return }
+
         let workspace = NSWorkspace.shared.notificationCenter
-        workspace.addObserver(
-            forName: NSWorkspace.willSleepNotification, object: nil, queue: .main
-        ) { [weak self] _ in
-            self?.systemSuspended = true
-            self?.monitor.suspend()
-        }
-        workspace.addObserver(
-            forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
-        ) { [weak self] _ in self?.resumeAfterSystemSuspension() }
+        workspaceObservers.append(
+            workspace.addObserver(
+                forName: NSWorkspace.willSleepNotification, object: nil, queue: .main
+            ) { [weak self] _ in
+                guard let self else { return }
+                self.isAsleep = true
+                self.monitor.suspend()
+            }
+        )
+        workspaceObservers.append(
+            workspace.addObserver(
+                forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
+            ) { [weak self] _ in
+                guard let self else { return }
+                self.isAsleep = false
+                self.resumeAfterSystemSuspension()
+            }
+        )
 
         let distributed = DistributedNotificationCenter.default()
-        distributed.addObserver(
-            forName: NSNotification.Name("com.apple.screenIsLocked"), object: nil, queue: .main
-        ) { [weak self] _ in
-            self?.systemSuspended = true
-            self?.monitor.suspend()
-        }
-        distributed.addObserver(
-            forName: NSNotification.Name("com.apple.screenIsUnlocked"), object: nil, queue: .main
-        ) { [weak self] _ in self?.resumeAfterSystemSuspension() }
+        distributedObservers.append(
+            distributed.addObserver(
+                forName: NSNotification.Name("com.apple.screenIsLocked"), object: nil, queue: .main
+            ) { [weak self] _ in
+                guard let self else { return }
+                self.isScreenLocked = true
+                self.monitor.suspend()
+            }
+        )
+        distributedObservers.append(
+            distributed.addObserver(
+                forName: NSNotification.Name("com.apple.screenIsUnlocked"), object: nil, queue: .main
+            ) { [weak self] _ in
+                guard let self else { return }
+                self.isScreenLocked = false
+                self.resumeAfterSystemSuspension()
+            }
+        )
+    }
+
+    private func removeSystemObservers() {
+        let workspace = NSWorkspace.shared.notificationCenter
+        for token in workspaceObservers { workspace.removeObserver(token) }
+        workspaceObservers.removeAll()
+
+        let distributed = DistributedNotificationCenter.default()
+        for token in distributedObservers { distributed.removeObserver(token) }
+        distributedObservers.removeAll()
     }
 
     private func resumeAfterSystemSuspension() {
-        systemSuspended = false
+        guard !systemSuspended else { return }
         // `resume` clears ClipboardMonitor's own suspension bit. Its immediate check is
         // harmless during a privacy pause because scheduleCapture gates on captureEnabled;
         // stopping it again leaves a correct baseline for the later manual resume.
@@ -967,7 +1035,9 @@ final class ClipboardManager {
                     }
                     NotificationCenter.default.post(name: Self.historyChanged, object: nil)
                     completion?(record)
-                    self.schedulePrivacyTimer()
+                    if privacy.expiry != nil || self.privacyTimer != nil {
+                        self.schedulePrivacyTimer()
+                    }
                     workerDone()
                 }
             }
@@ -976,64 +1046,92 @@ final class ClipboardManager {
 
     /// Records something dragged onto the panel from another application.
     ///
-    /// Down the same road a copy takes, deliberately: `insert` derives the preview, the
-    /// thumbnail, the search text and the content tag from the payload, so a dropped entry
-    /// is an ordinary row in every respect except the source it names. The size cap is
-    /// applied here rather than inside the store, because the cap is a setting and the
-    /// store does not read settings — this is what `ClipCapture.read` does for a copy.
-    ///
-    /// Takes the read's answer whole, `nil` included: `ClipDropIntake.read` always calls
-    /// back, and this is where a drop that came to nothing gets said out loud. Every other
-    /// outcome of a drop — saved, over the cap, images turned off — already ends in a HUD,
-    /// and the failure is the one the user is least able to work out on their own: the
-    /// list promised in blue that letting go would file the content away, and the row
-    /// simply never appears.
-    @discardableResult
-    func saveDropped(payload: ClipPayload?, kind: ClipKind?) -> ClipRecord? {
-        guard started, captureEnabled else { return nil }
+    /// Down the same road a copy takes, deliberately: payload hashing, preview building,
+    /// search indexing and image thumbnailing run off the main thread before `insert`,
+    /// preserving FIFO drop ordering and HUD feedback without blocking the UI.
+    func saveDropped(payload: ClipPayload?, kind: ClipKind?) {
+        guard started, captureEnabled else { return }
         guard let payload, let kind, !payload.isEmpty else {
             ClipboardHUD.shared.show(
                 "没有可保存的内容", symbol: "exclamationmark.triangle", style: .warning
             )
-            return nil
+            return
         }
         guard kind != .image || settings.recordImages else {
             ClipboardHUD.shared.show(
                 "设置里关掉了「记录图片」", symbol: "photo", style: .warning
             )
-            return nil
+            return
         }
 
-        let byteSize = ClipPayloadCoder.byteSize(payload)
-        let oversized = byteSize > settings.maxItemBytes
-        let record = store.insert(
-            ClipStore.Insertion(
+        pendingDrops.append(
+            PendingDrop(
                 payload: payload,
                 kind: kind,
-                oversized: oversized,
-                byteSize: byteSize,
-                sourceBundleID: nil,
-                sourceName: ClipDropIntake.sourceName
+                maxItemBytes: settings.maxItemBytes,
+                session: captureSession
             )
         )
-        NotificationCenter.default.post(name: Self.historyChanged, object: nil)
+        drainPendingDrops()
+    }
 
-        guard !oversized else {
-            ClipboardHUD.shared.show(
-                "这条内容超过了单条上限", detail: record.preview,
-                symbol: "exclamationmark.triangle", style: .warning
+    private func drainPendingDrops() {
+        guard !dropInFlight, !pendingDrops.isEmpty else { return }
+        dropInFlight = true
+        let drop = pendingDrops.removeFirst()
+
+        ClipCapture.analyzePayloadOffMain(drop.payload) { [weak self] analysis in
+            guard let self, !drop.session.isCancelled else {
+                DispatchQueue.main.async { [weak self] in
+                    self?.finishPendingDrop()
+                }
+                return
+            }
+            let oversized = analysis.byteSize > drop.maxItemBytes
+            let prepared = ClipStore.prepareCapturedPayload(
+                drop.payload, kind: drop.kind, analysis: analysis
             )
-            return record
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                defer { self.finishPendingDrop() }
+                guard !drop.session.isCancelled, self.started, self.captureEnabled else {
+                    return
+                }
+                let record = self.store.insert(
+                    ClipStore.Insertion(
+                        payload: drop.payload,
+                        kind: drop.kind,
+                        oversized: oversized,
+                        byteSize: analysis.byteSize,
+                        sourceBundleID: nil,
+                        sourceName: ClipDropIntake.sourceName,
+                        prepared: prepared
+                    )
+                )
+                NotificationCenter.default.post(name: Self.historyChanged, object: nil)
+
+                guard !oversized else {
+                    ClipboardHUD.shared.show(
+                        "这条内容超过了单条上限", detail: record.preview,
+                        symbol: "exclamationmark.triangle", style: .warning
+                    )
+                    return
+                }
+                // The list is still open behind the HUD and the new row is at the top of it, so
+                // this is a confirmation rather than the only account of what happened — but a
+                // drop lands with the pointer somewhere in the middle of the list, which is not
+                // where the row went.
+                ClipboardHUD.shared.show(
+                    "已保存到历史", detail: record.preview,
+                    symbol: "tray.and.arrow.down", style: .success
+                )
+            }
         }
-        // The list is still open behind the HUD and the new row is at the top of it, so
-        // this is a confirmation rather than the only account of what happened — but a
-        // drop lands with the pointer somewhere in the middle of the list, which is not
-        // where the row went.
-        ClipboardHUD.shared.show(
-            "已保存到历史", detail: record.preview,
-            symbol: "tray.and.arrow.down", style: .success
-        )
-        return record
+    }
+
+    private func finishPendingDrop() {
+        dropInFlight = false
+        drainPendingDrops()
     }
 
     // MARK: - Actions
@@ -1051,8 +1149,8 @@ final class ClipboardManager {
     }
 
     func togglePanel() {
-        if panel.isVisible {
-            panel.hide()
+        if panelIfLoaded?.isVisible == true {
+            panelIfLoaded?.hide()
             // A hidden panel has nobody watching the list, so the backstop drops back to
             // its slow, coalescing rate.
             monitor.setPanelVisible(false)
@@ -1070,8 +1168,7 @@ final class ClipboardManager {
         monitor.setPanelVisible(true)
         // The panel also closes itself — Escape, a completed paste, losing key — so the
         // monitor samples rather than relying on every one of those paths reporting in.
-        // Installed here because the controller is guaranteed to exist by this point.
-        monitor.trackPanelVisibility { [weak self] in self?.panel.isVisible ?? false }
+        monitor.trackPanelVisibility { [weak self] in self?.panelIfLoaded?.isVisible ?? false }
 
         // Deliberately no sweep here: retention is enforced after every capture and by
         // the hourly timer, and this is the one path where an O(n) walk plus a round of
@@ -1085,14 +1182,18 @@ final class ClipboardManager {
     /// Deferred until the hyper key is released — a ⌘C synthesized while ⌘⌃⌥⇧ are
     /// still latched arrives as ⌘⌃⌥⇧C and copies nothing.
     private func collectIntoQueue() {
+        collectGeneration &+= 1
+        let generation = collectGeneration
         pasteEnvironment.afterHyperRelease { [weak self] in
-            guard let self else { return }
+            guard let self, self.collectGeneration == generation,
+                  self.started, self.captureEnabled else { return }
             let source = NSWorkspace.shared.frontmostApplication
                 .map(ClipboardCaptureSource.init(application:)) ?? .unknown
             _ = Paster.sendCopy()
             // The copy is asynchronous and has no completion to hook, so watch the
             // change count for it rather than guessing at a delay.
-            self.monitor.waitForChange(timeout: 0.6) { changed in
+            self.monitor.waitForChange(timeout: 0.6) { [weak self] changed in
+                guard let self, self.collectGeneration == generation else { return }
                 guard changed else {
                     ClipboardHUD.shared.show(
                         "没有可复制的内容", symbol: "exclamationmark.triangle", style: .warning
@@ -1101,7 +1202,8 @@ final class ClipboardManager {
                 }
                 // We already recorded this change; stop the monitor recording it again.
                 self.monitor.acceptCurrentAsSeen()
-                self.scheduleCaptureFromPasteboard(source: source) { record in
+                self.scheduleCaptureFromPasteboard(source: source) { [weak self] record in
+                    guard let self, self.collectGeneration == generation else { return }
                     guard let record else {
                         ClipboardHUD.shared.show(
                             "这条内容没有被记录", symbol: "eye.slash", style: .warning
@@ -1243,15 +1345,21 @@ final class ClipboardManager {
         /// Carrying it means the type filtering and any RTF/HTML re-encoding happen once
         /// per paste instead of once for the check and again for the write.
         let paperwork: [Paster.Prepared]
+        /// Flattened text pieces produced while preflighting `.mergeableText`,
+        /// index-aligned with `payloads`. Carrying them prevents decoding payloads /
+        /// RTF / HTML a second time during placement or transform.
+        let mergedPieces: [String]
 
         init(
             records: [ClipRecord], payloads: [ClipPayload],
-            itemResults: [ClipboardItemResult], paperwork: [Paster.Prepared] = []
+            itemResults: [ClipboardItemResult], paperwork: [Paster.Prepared] = [],
+            mergedPieces: [String] = []
         ) {
             self.records = records
             self.payloads = payloads
             self.itemResults = itemResults
             self.paperwork = paperwork
+            self.mergedPieces = mergedPieces
         }
 
         /// The prepared output for `index`, but only when it was produced under the mode
@@ -1261,6 +1369,11 @@ final class ClipboardManager {
                 return nil
             }
             return paperwork[index]
+        }
+
+        func joinedMergedText(separator: String) -> String? {
+            guard mergedPieces.count == payloads.count, !mergedPieces.isEmpty else { return nil }
+            return mergedPieces.joined(separator: separator)
         }
     }
 
@@ -1363,6 +1476,8 @@ final class ClipboardManager {
         var failed = false
         var validRecords: [ClipRecord] = []
         var paperwork: [Paster.Prepared] = []
+        var mergedPieces: [String] = []
+        let separator = settings.joinSeparator
         for record in records {
             if record.oversized {
                 items.append(ClipboardItemResult(id: record.id, state: .failed(.oversized)))
@@ -1370,9 +1485,12 @@ final class ClipboardManager {
             } else if let payload = store.payload(for: record.id) {
                 let compatible: Bool
                 var prepared: Paster.Prepared?
+                var mergedPiece: String?
                 switch requirement {
                 case .any: compatible = true
-                case .mergeableText: compatible = Paster.isMergeCompatible(payload)
+                case .mergeableText:
+                    mergedPiece = Paster.mergeableText(from: payload, separator: separator)
+                    compatible = mergedPiece != nil
                 case .pasteAs(let mode):
                     // The compatibility answer *is* the prepared output. Keep it.
                     prepared = try? Paster.prepare(payload, as: mode).get()
@@ -1390,6 +1508,7 @@ final class ClipboardManager {
                     validRecords.append(record)
                     payloads.append(payload)
                     if let prepared { paperwork.append(prepared) }
+                    if let mergedPiece { mergedPieces.append(mergedPiece) }
                     items.append(ClipboardItemResult(id: record.id, state: .ready))
                 }
             } else {
@@ -1408,7 +1527,7 @@ final class ClipboardManager {
         return .success(
             PreparedBatch(
                 records: validRecords, payloads: payloads, itemResults: items,
-                paperwork: paperwork
+                paperwork: paperwork, mergedPieces: mergedPieces
             )
         )
     }
@@ -1430,16 +1549,28 @@ final class ClipboardManager {
 
         let placement: Result<Paster.Placement, Paster.PlacementFailure>
         if let transform = request.transform {
-            placement = Paster.placeTransformed(
-                request.prepared.payloads, separator: request.separator, transform: transform,
-                to: pasteEnvironment.pasteboard
-            )
+            if let joined = request.prepared.joinedMergedText(separator: request.separator) {
+                placement = Paster.placeText(
+                    transform.apply(to: joined), to: pasteEnvironment.pasteboard
+                )
+            } else {
+                placement = Paster.placeTransformed(
+                    request.prepared.payloads, separator: request.separator, transform: transform,
+                    to: pasteEnvironment.pasteboard
+                )
+            }
         } else if request.merged, request.prepared.payloads.count > 1 {
-            placement = Paster.placeMerged(
-                request.prepared.payloads, separator: request.separator,
-                as: request.pasteAs,
-                to: pasteEnvironment.pasteboard
-            )
+            if let joined = request.prepared.joinedMergedText(separator: request.separator) {
+                placement = Paster.placeText(
+                    joined, as: request.pasteAs, to: pasteEnvironment.pasteboard
+                )
+            } else {
+                placement = Paster.placeMerged(
+                    request.prepared.payloads, separator: request.separator,
+                    as: request.pasteAs,
+                    to: pasteEnvironment.pasteboard
+                )
+            }
         } else if let prepared = request.prepared.prepared(at: 0, as: request.pasteAs) {
             // Preflight already filtered and, for the rich modes, re-encoded this exact
             // payload under this exact mode. Write what it produced.
@@ -1578,11 +1709,15 @@ final class ClipboardManager {
         let token = UUID()
         pendingRestoreToken = token
         pendingRestoreSnapshot = snapshot
-        var work: DispatchWorkItem?
-        work = DispatchWorkItem { [weak self] in
-            guard let self, work?.isCancelled == false, self.pendingRestoreToken == token else {
+        let work = DispatchWorkItem { [weak self] in
+            guard let self,
+                  self.pendingRestoreToken == token,
+                  let snapshot = self.pendingRestoreSnapshot else {
                 return
             }
+            self.pendingRestore = nil
+            self.pendingRestoreToken = nil
+            self.pendingRestoreSnapshot = nil
             let result = Paster.restore(
                 snapshot, ifUnchangedSince: expectedChangeCount,
                 to: self.pasteEnvironment.pasteboard
@@ -1590,11 +1725,7 @@ final class ClipboardManager {
             if case .restored(let changeCount) = result {
                 self.monitor.ignore(changeCount: changeCount)
             }
-            self.pendingRestore = nil
-            self.pendingRestoreToken = nil
-            self.pendingRestoreSnapshot = nil
         }
-        guard let work else { return }
         pendingRestore = work
         pasteEnvironment.scheduleRestore(delay, work)
     }
@@ -1686,10 +1817,14 @@ final class ClipboardManager {
                 )
                 message = "已复制"
             } else {
-                placement = Paster.placeMerged(
-                    prepared.payloads, separator: settings.joinSeparator,
-                    to: pasteEnvironment.pasteboard
-                )
+                if let joined = prepared.joinedMergedText(separator: settings.joinSeparator) {
+                    placement = Paster.placeText(joined, to: pasteEnvironment.pasteboard)
+                } else {
+                    placement = Paster.placeMerged(
+                        prepared.payloads, separator: settings.joinSeparator,
+                        to: pasteEnvironment.pasteboard
+                    )
+                }
                 message = "已合并复制 \(prepared.payloads.count) 条"
             }
             return finishCopy(placement, prepared: prepared, successMessage: message, detail: nil)
@@ -1786,9 +1921,11 @@ final class ClipboardManager {
         // The queue holds ids, and one pointing at a row that is no longer in the history
         // dispenses nothing. Undoing puts the rows back but not their places in the
         // dispensing order, which is an order the user arranged and this cannot guess at.
-        for record in removed { queue.remove(record.id) }
+        let queueChanged = queue.remove(contentsOf: Set(removed.map(\.id)))
         NotificationCenter.default.post(name: Self.historyChanged, object: nil)
-        NotificationCenter.default.post(name: Self.queueChanged, object: nil)
+        if queueChanged {
+            NotificationCenter.default.post(name: Self.queueChanged, object: nil)
+        }
         ClipboardHUD.shared.show(
             "已删除 \(removed.count) 条 · ⌘Z 撤销",
             // Named while there is still time to take it back, and only where there is

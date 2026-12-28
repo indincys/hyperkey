@@ -111,6 +111,8 @@ final class ClipboardMonitor {
     /// a machine nobody was copying anything on, and was simultaneously too slow for the
     /// one moment it matters — the panel being open.
     private var pollInterval: TimeInterval = Cadence.base
+    private var scheduledTimerInterval: TimeInterval = 0
+    private var scheduledPanelVisible: Bool?
     private var panelVisible = false
     private var panelVisibility: (() -> Bool)?
     private var lastChangeAt: Date
@@ -129,6 +131,11 @@ final class ClipboardMonitor {
     private var pendingCopySource: PendingCopySource?
     /// Invalidates delayed `checkSoon` closures across stop/restart and destruction.
     private var scheduledCheckGeneration: UInt64 = 0
+    private var quickCheckWorkItem: DispatchWorkItem?
+    private var fallbackCheckWorkItem: DispatchWorkItem?
+    private var waitWorkItem: DispatchWorkItem?
+    private var waitGeneration: UInt64 = 0
+    private var pendingWaitCompletion: ((Bool) -> Void)?
     private let pendingSourceLifetime: TimeInterval = 0.75
     private let activeApplication: () -> ClipboardCaptureSource?
     private let now: () -> Date
@@ -159,9 +166,10 @@ final class ClipboardMonitor {
             object: nil,
             queue: .main
         ) { [weak self] notification in
+            guard let self, self.pendingCopySource != nil else { return }
             let application = notification.userInfo?[NSWorkspace.applicationUserInfoKey]
                 as? NSRunningApplication
-            self?.applicationDidChange(
+            self.applicationDidChange(
                 to: application.map(ClipboardCaptureSource.init(application:))
             )
         }
@@ -170,6 +178,13 @@ final class ClipboardMonitor {
     deinit {
         timer?.invalidate()
         scheduledCheckGeneration &+= 1
+        quickCheckWorkItem?.cancel()
+        fallbackCheckWorkItem?.cancel()
+        waitGeneration &+= 1
+        waitWorkItem?.cancel()
+        let pending = pendingWaitCompletion
+        pendingWaitCompletion = nil
+        pending?(false)
         if let applicationActivationObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(applicationActivationObserver)
         }
@@ -179,13 +194,14 @@ final class ClipboardMonitor {
 
     func start() {
         guard timer == nil else { return }
+        suspended = false
         lastChangeCount = pasteboard.changeCount
         // The idle clock restarts with the timer. Without this, a machine that slept for
         // an hour — or a capture pause that lasted one — resumed straight into the 5s
         // dormant rate, exactly when the user is most likely to be copying again.
         lastChangeAt = now()
         pollInterval = desiredInterval()
-        scheduleTimer()
+        scheduleTimer(interval: effectiveTimerInterval(for: pollInterval))
         log.info("clipboard monitor started (backstop \(self.pollInterval, format: .fixed(precision: 1))s)")
     }
 
@@ -222,19 +238,40 @@ final class ClipboardMonitor {
         )
     }
 
+    private func effectiveTimerInterval(for baseInterval: TimeInterval) -> TimeInterval {
+        guard !panelVisible else { return baseInterval }
+        var interval = baseInterval
+        if ProcessInfo.processInfo.isLowPowerModeEnabled {
+            interval = max(interval, Cadence.idle) * 1.5
+        }
+        if let anyEvent = CGEventType(rawValue: ~0) {
+            let hidIdle = CGEventSource.secondsSinceLastEventType(
+                .combinedSessionState, eventType: anyEvent
+            )
+            if hidIdle > 300 {
+                interval = max(interval, Cadence.dormant * 2)
+            }
+        }
+        return interval
+    }
+
     /// Reschedules only when the rate actually moves, so a hidden panel's steady state
     /// costs one `changeCount` read per tick and nothing else.
     private func applyCadence() {
         let desired = desiredInterval()
-        guard desired != pollInterval else { return }
+        let effective = effectiveTimerInterval(for: desired)
+        let modeChanged = scheduledPanelVisible != panelVisible
+        guard desired != pollInterval || effective != scheduledTimerInterval || modeChanged else {
+            return
+        }
         pollInterval = desired
         guard timer != nil else { return }
-        scheduleTimer()
+        scheduleTimer(interval: effective)
     }
 
-    private func scheduleTimer() {
+    private func scheduleTimer(interval: TimeInterval) {
         timer?.invalidate()
-        let timer = Timer(timeInterval: pollInterval, repeats: true) { [weak self] _ in
+        let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
             guard let self else { return }
             self.check()
             // Re-evaluated on the tick rather than from a second timer: crossing the
@@ -245,18 +282,37 @@ final class ClipboardMonitor {
             }
             self.applyCadence()
         }
-        // A little slack lets the system coalesce this with other timers instead of
-        // waking the CPU on its own schedule.
-        timer.tolerance = pollInterval / 3
-        RunLoop.main.add(timer, forMode: .common)
+        // Generous slack at idle/dormant lets the system coalesce wake-ups aggressively.
+        timer.tolerance = interval >= Cadence.idle ? interval * 0.5 : interval / 3
+        RunLoop.main.add(timer, forMode: panelVisible ? .common : .default)
         self.timer = timer
+        scheduledTimerInterval = interval
+        scheduledPanelVisible = panelVisible
+    }
+
+    private func stopPolling() {
+        timer?.invalidate()
+        timer = nil
+        scheduledTimerInterval = 0
+        scheduledPanelVisible = nil
+        pendingCopySource = nil
+        scheduledCheckGeneration &+= 1
+        cancelScheduledChecks()
+        cancelPendingWait()
+    }
+
+    private func cancelPendingWait() {
+        waitGeneration &+= 1
+        waitWorkItem?.cancel()
+        waitWorkItem = nil
+        let previous = pendingWaitCompletion
+        pendingWaitCompletion = nil
+        previous?(false)
     }
 
     func stop() {
-        timer?.invalidate()
-        timer = nil
-        pendingCopySource = nil
-        scheduledCheckGeneration &+= 1
+        suspended = false
+        stopPolling()
         log.info("clipboard monitor stopped")
     }
 
@@ -266,7 +322,8 @@ final class ClipboardMonitor {
     func suspend() {
         guard !suspended else { return }
         suspended = true
-        stop()
+        stopPolling()
+        log.info("clipboard monitor suspended")
     }
 
     func resume() {
@@ -286,11 +343,19 @@ final class ClipboardMonitor {
         applyCadence()
     }
 
+    private func cancelScheduledChecks() {
+        quickCheckWorkItem?.cancel()
+        quickCheckWorkItem = nil
+        fallbackCheckWorkItem?.cancel()
+        fallbackCheckWorkItem = nil
+    }
+
     /// Called from the event tap right after a copy keystroke. Two checks: one almost
     /// immediately, one a little later for applications that put the data on the
     /// pasteboard asynchronously.
     @discardableResult
     func checkSoon(source: ClipboardCaptureSource) -> Int {
+        cancelScheduledChecks()
         // A copy keystroke is activity whether or not the pasteboard transaction has
         // landed yet, so an application that writes slowly still finds a warm cadence.
         noteActivity()
@@ -301,14 +366,20 @@ final class ClipboardMonitor {
             expiresAt: now().addingTimeInterval(pendingSourceLifetime)
         )
         let generation = scheduledCheckGeneration
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) { [weak self] in
-            guard self?.scheduledCheckGeneration == generation else { return }
-            self?.check(expectedChangeCount: expectedChangeCount)
+        let quick = DispatchWorkItem { [weak self] in
+            guard let self, self.scheduledCheckGeneration == generation else { return }
+            self.quickCheckWorkItem = nil
+            self.check(expectedChangeCount: expectedChangeCount)
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
-            guard self?.scheduledCheckGeneration == generation else { return }
-            self?.check(expectedChangeCount: expectedChangeCount)
+        let fallback = DispatchWorkItem { [weak self] in
+            guard let self, self.scheduledCheckGeneration == generation else { return }
+            self.fallbackCheckWorkItem = nil
+            self.check(expectedChangeCount: expectedChangeCount)
         }
+        quickCheckWorkItem = quick
+        fallbackCheckWorkItem = fallback
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.03, execute: quick)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: fallback)
         return expectedChangeCount
     }
 
@@ -319,6 +390,7 @@ final class ClipboardMonitor {
         let current = pasteboard.changeCount
         guard current != lastChangeCount else { return }
         lastChangeCount = current
+        cancelScheduledChecks()
         // Any transaction at all — including our own writes, which mean the user is
         // actively pasting — is evidence the machine is in use. Back up to the base rate.
         noteActivity()
@@ -355,6 +427,7 @@ final class ClipboardMonitor {
     func applicationDidChange(to newApplication: ClipboardCaptureSource?) {
         guard let pending = pendingCopySource else { return }
         guard !sameApplication(newApplication, pending.source) else { return }
+        cancelScheduledChecks()
         let current = pasteboard.changeCount
 
         guard current != lastChangeCount else {
@@ -409,6 +482,7 @@ final class ClipboardMonitor {
     func acceptCurrentAsSeen() {
         lastChangeCount = pasteboard.changeCount
         pendingCopySource = nil
+        cancelScheduledChecks()
     }
 
     /// Backoff schedule for `waitForChange`. A fixed 20ms retry spent the whole 600ms
@@ -420,23 +494,53 @@ final class ClipboardMonitor {
     /// Waits for the pasteboard to change, for at most `timeout`. Used after
     /// synthesizing a ⌘C: the copy is asynchronous and there is no completion to hook.
     func waitForChange(timeout: TimeInterval, completion: @escaping (Bool) -> Void) {
-        let deadline = Date().addingTimeInterval(timeout)
-        let baseline = pasteboard.changeCount
-        var attemptIndex = 0
+        cancelPendingWait()
 
-        func attempt() {
-            if pasteboard.changeCount != baseline {
-                completion(true)
-                return
-            }
-            guard Date() < deadline else {
-                completion(false)
-                return
-            }
-            let delay = Self.waitBackoff[min(attemptIndex, Self.waitBackoff.count - 1)]
-            attemptIndex += 1
-            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { attempt() }
+        let baseline = pasteboard.changeCount
+        guard timeout > 0 else {
+            completion(false)
+            return
         }
-        attempt()
+        pendingWaitCompletion = completion
+        let deadline = ProcessInfo.processInfo.systemUptime + timeout
+        scheduleWaitProbe(
+            generation: waitGeneration,
+            baseline: baseline,
+            deadline: deadline,
+            attemptIndex: 0
+        )
+    }
+
+    private func scheduleWaitProbe(
+        generation: UInt64,
+        baseline: Int,
+        deadline: TimeInterval,
+        attemptIndex: Int
+    ) {
+        let delay = Self.waitBackoff[min(attemptIndex, Self.waitBackoff.count - 1)]
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.waitGeneration == generation else { return }
+            self.waitWorkItem = nil
+            if self.pasteboard.changeCount != baseline {
+                let completion = self.pendingWaitCompletion
+                self.pendingWaitCompletion = nil
+                completion?(true)
+                return
+            }
+            if ProcessInfo.processInfo.systemUptime >= deadline {
+                let completion = self.pendingWaitCompletion
+                self.pendingWaitCompletion = nil
+                completion?(false)
+                return
+            }
+            self.scheduleWaitProbe(
+                generation: generation,
+                baseline: baseline,
+                deadline: deadline,
+                attemptIndex: attemptIndex + 1
+            )
+        }
+        waitWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 }

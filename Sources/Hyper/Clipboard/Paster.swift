@@ -33,6 +33,35 @@ enum Paster {
         /// ordinary text for every other clipboard tool to record. Hyper ignores its
         /// own restore; nothing else on the machine does.
         var privacyMarkers: [String: Data] = [:]
+        fileprivate var isSanitized: Bool = false
+
+        init(
+            payload: ClipPayload,
+            changeCount: Int,
+            privacyMarkers: [String: Data] = [:]
+        ) {
+            self.payload = payload
+            self.changeCount = changeCount
+            self.privacyMarkers = privacyMarkers
+            self.isSanitized = false
+        }
+
+        fileprivate init(
+            sanitizedPayload payload: ClipPayload,
+            changeCount: Int,
+            privacyMarkers: [String: Data]
+        ) {
+            self.payload = payload
+            self.changeCount = changeCount
+            self.privacyMarkers = privacyMarkers
+            self.isSanitized = true
+        }
+
+        static func == (lhs: PasteboardSnapshot, rhs: PasteboardSnapshot) -> Bool {
+            lhs.payload == rhs.payload
+                && lhs.changeCount == rhs.changeCount
+                && lhs.privacyMarkers == rhs.privacyMarkers
+        }
     }
 
     enum RestoreResult: Equatable {
@@ -217,29 +246,31 @@ enum Paster {
     private static func richRepresentations(
         for bucket: [String: Data], mode: PasteAsMode
     ) -> [String: Data]? {
-        guard let attributed = attributedString(for: bucket) else { return nil }
-        let range = NSRange(location: 0, length: attributed.length)
-        let plain = Data(attributed.string.utf8)
-        var result = [UTType.utf8PlainText.identifier: plain]
+        autoreleasepool {
+            guard let attributed = attributedString(for: bucket) else { return nil }
+            let range = NSRange(location: 0, length: attributed.length)
+            let plain = Data(attributed.string.utf8)
+            var result = [UTType.utf8PlainText.identifier: plain]
 
-        if mode == .richText || mode == .rtf,
-           let rtf = try? attributed.data(
-               from: range,
-               documentAttributes: [.documentType: NSAttributedString.DocumentType.rtf]
-           ), rtf.count <= ClipPasteboardTypePolicy.maximumRichTextBytes {
-            result[UTType.rtf.identifier] = rtf
+            if mode == .richText || mode == .rtf,
+               let rtf = try? attributed.data(
+                   from: range,
+                   documentAttributes: [.documentType: NSAttributedString.DocumentType.rtf]
+               ), rtf.count <= ClipPasteboardTypePolicy.maximumRichTextBytes {
+                result[UTType.rtf.identifier] = rtf
+            }
+            if mode == .richText || mode == .html,
+               let html = try? attributed.data(
+                   from: range,
+                   documentAttributes: [.documentType: NSAttributedString.DocumentType.html]
+               ), html.count <= ClipPasteboardTypePolicy.maximumRichTextBytes {
+                result[UTType.html.identifier] = html
+            }
+            // If AppKit refuses a requested rich encoding, the published plain fallback is
+            // still honest. It is better than retaining malformed source bytes under a rich
+            // identifier and asking the target application to parse them.
+            return result
         }
-        if mode == .richText || mode == .html,
-           let html = try? attributed.data(
-               from: range,
-               documentAttributes: [.documentType: NSAttributedString.DocumentType.html]
-           ), html.count <= ClipPasteboardTypePolicy.maximumRichTextBytes {
-            result[UTType.html.identifier] = html
-        }
-        // If AppKit refuses a requested rich encoding, the published plain fallback is
-        // still honest. It is better than retaining malformed source bytes under a rich
-        // identifier and asking the target application to parse them.
-        return result
     }
 
     private static func attributedString(for bucket: [String: Data]) -> NSAttributedString? {
@@ -287,10 +318,7 @@ enum Paster {
     ) -> Result<Placement, PlacementFailure> {
         switch flatten(payloads, separator: separator) {
         case .success(let text):
-            return place(
-                [[UTType.utf8PlainText.identifier: Data(text.utf8)]],
-                as: mode, to: pasteboard
-            )
+            return placeText(text, as: mode, to: pasteboard)
         case .failure(let failure): return .failure(failure)
         }
     }
@@ -308,6 +336,22 @@ enum Paster {
     }
 
     static func placeText(
+        _ text: String,
+        as mode: PasteAsMode,
+        to pasteboard: NSPasteboard = .general
+    ) -> Result<Placement, PlacementFailure> {
+        switch mode {
+        case .original, .plainText:
+            return placeText(text, to: pasteboard)
+        case .richText, .rtf, .html:
+            return place(
+                [[UTType.utf8PlainText.identifier: Data(text.utf8)]],
+                as: mode, to: pasteboard
+            )
+        }
+    }
+
+    static func placeText(
         _ text: String, to pasteboard: NSPasteboard = .general
     ) -> Result<Placement, PlacementFailure> {
         pasteboard.clearContents()
@@ -317,6 +361,13 @@ enum Paster {
         return .success(Placement(changeCount: pasteboard.changeCount))
     }
 
+    static func mergeableText(from payload: ClipPayload, separator: String) -> String? {
+        if let text = ClipCapture.plainText(from: payload) { return text }
+        let urls = ClipCapture.fileURLs(from: payload)
+        guard !urls.isEmpty else { return nil }
+        return urls.map(\.path).joined(separator: separator)
+    }
+
     private static func flatten(
         _ payloads: [ClipPayload], separator: String
     ) -> Result<String, PlacementFailure> {
@@ -324,13 +375,10 @@ enum Paster {
         var pieces: [String] = []
         pieces.reserveCapacity(payloads.count)
         for (index, payload) in payloads.enumerated() {
-            if let text = ClipCapture.plainText(from: payload) {
-                pieces.append(text)
-                continue
+            guard let piece = mergeableText(from: payload, separator: separator) else {
+                return .failure(.incompatiblePayload(index: index))
             }
-            let urls = ClipCapture.fileURLs(from: payload)
-            guard !urls.isEmpty else { return .failure(.incompatiblePayload(index: index)) }
-            pieces.append(urls.map(\.path).joined(separator: separator))
+            pieces.append(piece)
         }
         return .success(pieces.joined(separator: separator))
     }
@@ -343,34 +391,67 @@ enum Paster {
     private static let privacyMarkerTypes = ClipCapture.concealedTypes
         .union(ClipCapture.transientTypes)
     private static let maximumPrivacyMarkerBytes = 1024
+    private static let snapshotMaximumBytes = 20 * 1024 * 1024
+    private static let snapshotMaximumTypeReads = 256
 
     static func snapshot(_ pasteboard: NSPasteboard = .general) -> PasteboardSnapshot {
         var payload: ClipPayload = []
         var markers: [String: Data] = [:]
+        var totalBytes = 0
+        var typeReads = 0
+
         for item in pasteboard.pasteboardItems ?? [] {
-            var bucket: [String: Data] = [:]
-            for type in item.types {
+            let offeredTypes = item.types
+            let dropTIFF = offeredTypes.contains(.png)
+            var contentTypes: [NSPasteboard.PasteboardType] = []
+            contentTypes.reserveCapacity(offeredTypes.count)
+
+            for type in offeredTypes {
                 if privacyMarkerTypes.contains(type.rawValue) {
                     // A marker means something by being present. Its bytes are kept
                     // only when they are small enough to be a flag rather than content.
-                    let data = item.data(forType: type) ?? Data()
+                    let data: Data = autoreleasepool { item.data(forType: type) ?? Data() }
                     markers[type.rawValue] = data.count <= maximumPrivacyMarkerBytes
                         ? data : Data()
                     continue
                 }
+                if dropTIFF, type == .tiff { continue }
                 guard ClipPasteboardTypePolicy.isAllowListedIdentifier(type.rawValue) else {
                     continue
                 }
-                guard let data = item.data(forType: type) else { continue }
-                guard ClipPasteboardTypePolicy.shouldPreserve(type.rawValue, data: data) else {
-                    continue
+                contentTypes.append(type)
+            }
+
+            if contentTypes.count > 1 {
+                contentTypes.sort {
+                    let left = ClipPasteboardTypePolicy.priority(of: $0.rawValue)
+                    let right = ClipPasteboardTypePolicy.priority(of: $1.rawValue)
+                    return left == right ? $0.rawValue < $1.rawValue : left < right
                 }
-                bucket[type.rawValue] = data
+            }
+
+            var bucket: [String: Data] = [:]
+            for type in contentTypes {
+                guard typeReads < snapshotMaximumTypeReads,
+                      totalBytes < snapshotMaximumBytes else { break }
+                typeReads += 1
+                let preserved: Data? = autoreleasepool {
+                    guard let data = item.data(forType: type) else { return nil }
+                    guard ClipPasteboardTypePolicy.shouldPreserve(type.rawValue, data: data) else {
+                        return nil
+                    }
+                    guard data.count <= snapshotMaximumBytes - totalBytes else { return nil }
+                    return data
+                }
+                if let preserved {
+                    totalBytes += preserved.count
+                    bucket[type.rawValue] = preserved
+                }
             }
             if !bucket.isEmpty { payload.append(bucket) }
         }
         return PasteboardSnapshot(
-            payload: payload, changeCount: pasteboard.changeCount, privacyMarkers: markers
+            sanitizedPayload: payload, changeCount: pasteboard.changeCount, privacyMarkers: markers
         )
     }
 
@@ -390,10 +471,18 @@ enum Paster {
             pasteboard.clearContents()
             return .restored(changeCount: pasteboard.changeCount)
         }
-        let written = prepare(snapshot.payload, as: .original).flatMap {
-            write($0.output, privacyMarkers: snapshot.privacyMarkers, to: pasteboard)
+        let output: ClipPayload
+        if snapshot.isSanitized {
+            output = snapshot.payload
+        } else {
+            switch prepare(snapshot.payload, as: .original) {
+            case .success(let prepared):
+                output = prepared.output
+            case .failure(let failure):
+                return .failed(failure)
+            }
         }
-        switch written {
+        switch write(output, privacyMarkers: snapshot.privacyMarkers, to: pasteboard) {
         case .success(let placement): return .restored(changeCount: placement.changeCount)
         case .failure(let failure): return .failed(failure)
         }
@@ -401,6 +490,14 @@ enum Paster {
 
     static let minimumRestoreDelay: TimeInterval = 0.2
     static let maximumRestoreDelay: TimeInterval = 1.5
+
+    private static let expensiveRestoreTypes: Set<String> = [
+        NSPasteboard.PasteboardType.tiff.rawValue,
+        NSPasteboard.PasteboardType.png.rawValue,
+        NSPasteboard.PasteboardType.rtf.rawValue,
+        NSPasteboard.PasteboardType.html.rawValue,
+        NSPasteboard.PasteboardType.fileURL.rawValue,
+    ]
 
     /// Gives the receiving application a bounded opportunity to consume the payload.
     /// More items, representations and bytes cost more, as does switching applications;
@@ -415,20 +512,13 @@ enum Paster {
         var itemCount = 0
         var representationCount = 0
         var hasExpensiveRepresentation = false
-        let expensiveTypes: Set<String> = [
-            NSPasteboard.PasteboardType.tiff.rawValue,
-            NSPasteboard.PasteboardType.png.rawValue,
-            NSPasteboard.PasteboardType.rtf.rawValue,
-            NSPasteboard.PasteboardType.html.rawValue,
-            NSPasteboard.PasteboardType.fileURL.rawValue,
-        ]
 
         for payload in payloads {
             itemCount += payload.count
             for bucket in payload {
                 representationCount += bucket.count
                 if !hasExpensiveRepresentation,
-                   bucket.keys.contains(where: expensiveTypes.contains) {
+                   bucket.keys.contains(where: expensiveRestoreTypes.contains) {
                     hasExpensiveRepresentation = true
                 }
                 for data in bucket.values where byteCount < byteCostCeiling {
@@ -461,32 +551,90 @@ enum Paster {
             return
         }
 
-        let alreadyFrontmost =
-            NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier
-        if alreadyFrontmost {
+        let targetPID = app.processIdentifier
+        if NSWorkspace.shared.frontmostApplication?.processIdentifier == targetPID {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) { body(.ready) }
             return
         }
 
-        var attempts = 0
-        func waitForFront() {
-            guard !app.isTerminated else {
-                body(.targetUnavailable)
-                return
+        let center = NSWorkspace.shared.notificationCenter
+        var activationObserver: NSObjectProtocol?
+        var terminationObserver: NSObjectProtocol?
+        var timeoutWork: DispatchWorkItem?
+        var completed = false
+
+        func finish(_ result: ActivationResult) {
+            guard !completed else { return }
+            completed = true
+            timeoutWork?.cancel()
+            timeoutWork = nil
+            if let token = activationObserver {
+                center.removeObserver(token)
+                activationObserver = nil
             }
-            attempts += 1
-            if NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier {
+            if let token = terminationObserver {
+                center.removeObserver(token)
+                terminationObserver = nil
+            }
+            switch result {
+            case .ready:
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) { body(.ready) }
-                return
-            }
-            guard attempts <= 25 else {
-                log.warning("target app never came to the front; paste cancelled")
+            case .targetUnavailable:
                 body(.targetUnavailable)
+            }
+        }
+
+        activationObserver = center.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { notification in
+            if app.isTerminated {
+                finish(.targetUnavailable)
                 return
             }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.02) { waitForFront() }
+            let activated = notification.userInfo?[NSWorkspace.applicationUserInfoKey]
+                as? NSRunningApplication
+            if activated?.processIdentifier == targetPID
+                || NSWorkspace.shared.frontmostApplication?.processIdentifier == targetPID {
+                finish(.ready)
+            }
         }
-        waitForFront()
+
+        terminationObserver = center.addObserver(
+            forName: NSWorkspace.didTerminateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { notification in
+            let terminated = notification.userInfo?[NSWorkspace.applicationUserInfoKey]
+                as? NSRunningApplication
+            if terminated?.processIdentifier == targetPID || app.isTerminated {
+                finish(.targetUnavailable)
+            }
+        }
+
+        // Re-check once after installing observers so an activation or termination that
+        // landed between `activate()` and `addObserver()` cannot be missed.
+        if app.isTerminated {
+            finish(.targetUnavailable)
+            return
+        }
+        if NSWorkspace.shared.frontmostApplication?.processIdentifier == targetPID {
+            finish(.ready)
+            return
+        }
+
+        let timeout = DispatchWorkItem {
+            if !app.isTerminated,
+               NSWorkspace.shared.frontmostApplication?.processIdentifier == targetPID {
+                finish(.ready)
+            } else {
+                log.warning("target app never came to the front; paste cancelled")
+                finish(.targetUnavailable)
+            }
+        }
+        timeoutWork = timeout
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: timeout)
     }
 
     // MARK: - Synthetic keystrokes

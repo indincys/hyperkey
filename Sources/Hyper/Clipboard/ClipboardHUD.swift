@@ -30,12 +30,16 @@ final class ClipboardHUD {
     /// How much of a content summary the second line carries. Long enough to recognise
     /// what was acted on, short enough that the HUD stays a HUD.
     private static let detailLimit = 30
+    private static let idleTeardownDelay: TimeInterval = 30
 
     private var panel: NSPanel?
+    private var effectView: NSVisualEffectView?
     private var label: NSTextField?
     private var detailLabel: NSTextField?
     private var symbolView: NSImageView?
     private var dismissWorkItem: DispatchWorkItem?
+    private var teardownWorkItem: DispatchWorkItem?
+    private var showGeneration: UInt64 = 0
 
     private init() {}
 
@@ -49,7 +53,15 @@ final class ClipboardHUD {
         style: Style = .normal,
         duration: TimeInterval = 1.3
     ) {
+        dismissWorkItem?.cancel()
+        dismissWorkItem = nil
+        teardownWorkItem?.cancel()
+        teardownWorkItem = nil
+        showGeneration &+= 1
+        let generation = showGeneration
+
         let panel = existingPanel()
+        effectView?.state = .active
         label?.stringValue = text
         let summary = detail.flatMap(Self.summarise)
         detailLabel?.stringValue = summary ?? ""
@@ -67,29 +79,57 @@ final class ClipboardHUD {
             panel.animator().alphaValue = 1
         }
 
-        dismissWorkItem?.cancel()
-        let item = DispatchWorkItem { [weak self] in self?.dismiss() }
+        let item = DispatchWorkItem { [weak self] in
+            guard let self, self.showGeneration == generation else { return }
+            self.dismiss()
+        }
         dismissWorkItem = item
         DispatchQueue.main.asyncAfter(deadline: .now() + duration, execute: item)
     }
 
     func dismiss() {
+        dismissWorkItem?.cancel()
+        dismissWorkItem = nil
         guard let panel else { return }
+        let generation = showGeneration
         NSAnimationContext.runAnimationGroup { context in
             context.duration = 0.2
             panel.animator().alphaValue = 0
-        } completionHandler: {
+        } completionHandler: { [weak self] in
+            guard let self, self.showGeneration == generation, self.panel === panel else { return }
             panel.orderOut(nil)
+            self.effectView?.state = .inactive
+            self.scheduleIdleTeardown(generation: generation)
         }
+    }
+
+    private func scheduleIdleTeardown(generation: UInt64) {
+        teardownWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self, self.showGeneration == generation else { return }
+            self.teardownPanel()
+        }
+        teardownWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.idleTeardownDelay, execute: item)
+    }
+
+    private func teardownPanel() {
+        teardownWorkItem?.cancel()
+        teardownWorkItem = nil
+        panel?.orderOut(nil)
+        panel?.close()
+        panel = nil
+        effectView = nil
+        label = nil
+        detailLabel = nil
+        symbolView = nil
     }
 
     /// One line, no runs of blanks, and never longer than `detailLimit`. A copied code
     /// block is mostly indentation, and dropped into the HUD unchanged it would show as
     /// thirty characters of nothing.
     private static func summarise(_ detail: String) -> String? {
-        let collapsed = detail
-            .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let collapsed = ClipCapture.collapsedPreview(detail, limit: detailLimit + 1)
         guard !collapsed.isEmpty else { return nil }
         guard collapsed.count > detailLimit else { return collapsed }
         return String(collapsed.prefix(detailLimit)) + "…"
@@ -106,6 +146,7 @@ final class ClipboardHUD {
             backing: .buffered,
             defer: false
         )
+        panel.isReleasedWhenClosed = false
         panel.level = .statusBar
         panel.isOpaque = false
         panel.backgroundColor = .clear
@@ -163,6 +204,7 @@ final class ClipboardHUD {
 
         panel.contentView = effect
         self.panel = panel
+        self.effectView = effect
         self.label = label
         self.detailLabel = detailLabel
         self.symbolView = symbolView

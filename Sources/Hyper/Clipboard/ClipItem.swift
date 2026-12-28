@@ -1,5 +1,6 @@
 import AppKit
 import CryptoKit
+import Darwin
 import Foundation
 import ImageIO
 import UniformTypeIdentifiers
@@ -103,6 +104,17 @@ enum ClipImageCodec {
         UTType.png.identifier, UTType.jpeg.identifier, UTType.heic.identifier,
         UTType.gif.identifier, UTType.tiff.identifier,
     ]
+    static let typeIdentifierSet = Set(typeIdentifiers)
+
+    private static let noCacheSourceOptions: CFDictionary = [
+        kCGImageSourceShouldCache: false,
+    ] as CFDictionary
+    private static let decodeImageOptions: CFDictionary = [
+        kCGImageSourceShouldCacheImmediately: true,
+    ] as CFDictionary
+    private static let jpegEncodeOptions: CFDictionary = [
+        kCGImageDestinationLossyCompressionQuality: 0.92,
+    ] as CFDictionary
 
     struct DecodedImage {
         let image: CGImage
@@ -111,25 +123,30 @@ enum ClipImageCodec {
     }
 
     static func decode(_ data: Data) -> DecodedImage? {
-        guard let dimensions = dimensions(of: data),
-              let source = CGImageSourceCreateWithData(data as CFData, [
-                  kCGImageSourceShouldCache: false,
-              ] as CFDictionary),
-              let image = CGImageSourceCreateImageAtIndex(source, 0, [
-                  kCGImageSourceShouldCacheImmediately: true,
-              ] as CFDictionary)
-        else { return nil }
-        return DecodedImage(
-            image: image, pixelWidth: dimensions.width, pixelHeight: dimensions.height
-        )
+        guard !data.isEmpty, data.count <= maximumEncodedBytes else { return nil }
+        return autoreleasepool {
+            guard let source = CGImageSourceCreateWithData(data as CFData, noCacheSourceOptions),
+                  let dimensions = dimensions(from: source),
+                  let image = CGImageSourceCreateImageAtIndex(source, 0, decodeImageOptions)
+            else { return nil }
+            return DecodedImage(
+                image: image, pixelWidth: dimensions.width, pixelHeight: dimensions.height
+            )
+        }
     }
 
     static func dimensions(of data: Data) -> (width: Int, height: Int)? {
-        guard !data.isEmpty, data.count <= maximumEncodedBytes,
-              let source = CGImageSourceCreateWithData(data as CFData, [
-                  kCGImageSourceShouldCache: false,
-              ] as CFDictionary),
-              CGImageSourceGetCount(source) > 0,
+        guard !data.isEmpty, data.count <= maximumEncodedBytes else { return nil }
+        return autoreleasepool {
+            guard let source = CGImageSourceCreateWithData(data as CFData, noCacheSourceOptions) else {
+                return nil
+            }
+            return dimensions(from: source)
+        }
+    }
+
+    private static func dimensions(from source: CGImageSource) -> (width: Int, height: Int)? {
+        guard CGImageSourceGetCount(source) > 0,
               let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil)
                   as? [CFString: Any],
               let width = (properties[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,
@@ -144,18 +161,20 @@ enum ClipImageCodec {
     static func encode(
         _ image: CGImage, as type: String, maximumBytes: Int = maximumEncodedBytes
     ) -> Data? {
-        let output = NSMutableData()
-        guard let destination = CGImageDestinationCreateWithData(
-            output, type as CFString, 1, nil
-        ) else { return nil }
-        let properties: CFDictionary? = type == UTType.jpeg.identifier
-            ? [kCGImageDestinationLossyCompressionQuality: 0.92] as CFDictionary
-            : nil
-        CGImageDestinationAddImage(destination, image, properties)
-        guard CGImageDestinationFinalize(destination) else { return nil }
-        let data = output as Data
-        guard !data.isEmpty, data.count <= maximumBytes else { return nil }
-        return data
+        autoreleasepool {
+            let output = NSMutableData()
+            guard let destination = CGImageDestinationCreateWithData(
+                output, type as CFString, 1, nil
+            ) else { return nil }
+            let properties: CFDictionary? = type == UTType.jpeg.identifier
+                ? jpegEncodeOptions
+                : nil
+            CGImageDestinationAddImage(destination, image, properties)
+            guard CGImageDestinationFinalize(destination) else { return nil }
+            let data = output as Data
+            guard !data.isEmpty, data.count <= maximumBytes else { return nil }
+            return data
+        }
     }
 
     /// Validates all image representations, drops malformed siblings, retains every
@@ -169,20 +188,53 @@ enum ClipImageCodec {
         var total = 0
 
         for bucket in payload {
-            var safe = bucket.filter { !typeIdentifiers.contains($0.key) }
-            let validImages = typeIdentifiers.compactMap { type -> (String, Data)? in
-                guard let data = bucket[type], decode(data) != nil else { return nil }
-                return (type, data)
+            var safe = bucket.filter { !typeIdentifierSet.contains($0.key) }
+            var validImages: [(String, Data)] = []
+            validImages.reserveCapacity(typeIdentifiers.count)
+            var synthesisSource: (type: String, image: CGImage)?
+
+            for type in typeIdentifiers {
+                guard let data = bucket[type] else { continue }
+                let shouldRetainDecoded = type != UTType.png.identifier
+                    && type != UTType.tiff.identifier
+                    && safe[UTType.png.identifier] == nil
+                    && safe[UTType.tiff.identifier] == nil
+                    && synthesisSource == nil
+                let isValid: Bool = autoreleasepool {
+                    guard let decoded = decode(data) else { return false }
+                    if shouldRetainDecoded {
+                        synthesisSource = (type, decoded.image)
+                    }
+                    return true
+                }
+                guard isValid else { continue }
+                validImages.append((type, data))
+                safe[type] = data
+                if type == UTType.png.identifier || type == UTType.tiff.identifier {
+                    synthesisSource = nil
+                }
             }
             guard !validImages.isEmpty else { return nil }
-            for (type, data) in validImages { safe[type] = data }
 
             if safe[UTType.png.identifier] == nil,
-               safe[UTType.tiff.identifier] == nil,
-               let source = validImages.first,
-               let decoded = decode(source.1),
-               let png = encode(decoded.image, as: UTType.png.identifier) {
-                safe[UTType.png.identifier] = png
+               safe[UTType.tiff.identifier] == nil {
+                let png: Data? = autoreleasepool {
+                    if let source = synthesisSource,
+                       let encoded = encode(source.image, as: UTType.png.identifier) {
+                        return encoded
+                    }
+                    for (type, data) in validImages where type != synthesisSource?.type {
+                        if let decoded = decode(data),
+                           let encoded = encode(decoded.image, as: UTType.png.identifier) {
+                            return encoded
+                        }
+                    }
+                    return nil
+                }
+                synthesisSource = nil
+                if let png { safe[UTType.png.identifier] = png }
+            } else {
+                synthesisSource = nil
             }
             guard safe[UTType.png.identifier] != nil || safe[UTType.tiff.identifier] != nil else {
                 return nil
@@ -219,12 +271,17 @@ enum ClipImageCodec {
     static func representation(
         from payload: ClipPayload, requestedType: String
     ) -> Data? {
-        guard typeIdentifiers.contains(requestedType) else { return nil }
+        guard typeIdentifierSet.contains(requestedType) else { return nil }
         for item in payload {
-            if let exact = item[requestedType], decode(exact) != nil { return exact }
+            if let exact = item[requestedType],
+               autoreleasepool(invoking: { decode(exact) != nil }) {
+                return exact
+            }
         }
-        guard let decoded = decodedSource(from: payload) else { return nil }
-        return encode(decoded.image, as: requestedType)
+        return autoreleasepool {
+            guard let decoded = decodedSource(from: payload) else { return nil }
+            return encode(decoded.image, as: requestedType)
+        }
     }
 
     private static func decodedSource(from payload: ClipPayload) -> DecodedImage? {
@@ -298,6 +355,7 @@ enum ClipPasteboardTypePolicy {
         "com.apple.WebKit.custom-pasteboard-data", "com.apple.webarchive",
         "com.apple.webpasteboard",
     ]
+    private static let binaryPlistMagic: [UInt8] = Array("bplist00".utf8)
 
     static func isAllowListedIdentifier(_ identifier: String) -> Bool {
         publicTypes.contains(identifier) || interoperablePrivateTypeIdentifiers.contains(identifier)
@@ -320,7 +378,7 @@ enum ClipPasteboardTypePolicy {
               data.count <= maximumPrivateRepresentationBytes
         else { return false }
         if binaryPlistPrivateTypes.contains(identifier) {
-            return data.count >= 8 && data.prefix(8).elementsEqual(Data("bplist00".utf8))
+            return data.count >= 8 && data.prefix(8).elementsEqual(binaryPlistMagic)
         }
         return true
     }
@@ -561,6 +619,8 @@ enum ClipPayloadCoder {
     private static let maximumItems = 4_096
     private static let maximumRepresentations = 16_384
     private static let maximumDecodedBytes = 64 * 1024 * 1024
+    private static let binaryPlistMagic: [UInt8] = Array("bplist00".utf8)
+    private static let itemSeparator: [UInt8] = [0x1e]
 
     /// A binary property list — `[[String: Data]]` is already a valid plist object, so
     /// this needs no schema of its own and stays readable with `plutil`.
@@ -577,7 +637,7 @@ enum ClipPayloadCoder {
 
     static func decode(_ data: Data) -> ClipPayload? {
         guard data.count >= 8, data.count <= maximumEncodedBytes,
-              data.prefix(8).elementsEqual(Data("bplist00".utf8))
+              data.prefix(8).elementsEqual(binaryPlistMagic)
         else { return nil }
         guard let object = try? PropertyListSerialization.propertyList(
             from: data, options: [], format: nil
@@ -602,10 +662,12 @@ enum ClipPayloadCoder {
 
     static func byteSize(_ payload: ClipPayload) -> Int {
         var total = 0
-        for data in payload.flatMap(\.values) {
-            let (next, overflowed) = total.addingReportingOverflow(data.count)
-            if overflowed { return .max }
-            total = next
+        for item in payload {
+            for data in item.values {
+                let (next, overflowed) = total.addingReportingOverflow(data.count)
+                if overflowed { return .max }
+                total = next
+            }
         }
         return total
     }
@@ -616,10 +678,15 @@ enum ClipPayloadCoder {
         // or the same copy would produce a different digest on different runs.
         for item in payload {
             for key in item.keys.sorted() {
-                hasher.update(data: Data(key.utf8))
-                hasher.update(data: item[key] ?? Data())
+                var mutableKey = key
+                mutableKey.withUTF8 { bytes in
+                    hasher.update(bufferPointer: UnsafeRawBufferPointer(bytes))
+                }
+                if let value = item[key], !value.isEmpty {
+                    hasher.update(data: value)
+                }
             }
-            hasher.update(data: Data([0x1e]))
+            hasher.update(data: itemSeparator)
         }
         return ClipHex.string(hasher.finalize())
     }
@@ -734,9 +801,31 @@ enum ClipCapture {
         let plainText: String?
     }
 
+    private static let plainTextTypes: Set<String> = [
+        NSPasteboard.PasteboardType.string.rawValue,
+        "public.utf8-plain-text",
+        "public.text",
+    ]
+    private static let classificationTextTypes = [
+        NSPasteboard.PasteboardType.string.rawValue,
+        "public.utf8-plain-text",
+        "public.text",
+    ]
+    private static let plainTextOnlyTypes = [
+        NSPasteboard.PasteboardType.string.rawValue,
+        "public.utf8-plain-text",
+        "public.utf16-external-plain-text",
+        "public.utf16-plain-text",
+        "public.text",
+    ]
+    private static let urlSchemes: Set<String> = ["http", "https", "ftp", "mailto"]
+    private static let nulSeparator: [UInt8] = [0]
+
     private static let payloadAnalysisQueue = DispatchQueue(
-        label: "dev.hyper.clipboard.capture-analysis", qos: .utility,
-        attributes: .concurrent
+        label: "dev.hyper.clipboard.capture-analysis",
+        qos: .utility,
+        attributes: .concurrent,
+        autoreleaseFrequency: .workItem
     )
 
     static func analyzePayloadOffMain(
@@ -767,8 +856,14 @@ enum ClipCapture {
     static func read(items: [NSPasteboardItem], options: Options) -> Outcome {
         guard !items.isEmpty else { return .ignored("empty") }
 
-        let offeredTypesByItem = items.map { $0.types.map(\.rawValue) }
-        let allTypes = Set(items.flatMap { $0.types.map(\.rawValue) })
+        var offeredTypesByItem: [[String]] = []
+        offeredTypesByItem.reserveCapacity(items.count)
+        var allTypes = Set<String>()
+        for item in items {
+            let offeredTypes = item.types.map(\.rawValue)
+            offeredTypesByItem.append(offeredTypes)
+            allTypes.formUnion(offeredTypes)
+        }
 
         if options.skipConcealed, !allTypes.isDisjoint(with: concealedTypes) {
             return .ignored("concealed")
@@ -794,7 +889,7 @@ enum ClipCapture {
 
         var candidates: [Candidate] = []
         for (itemIndex, item) in items.enumerated() {
-            let offeredTypes = item.types.map(\.rawValue)
+            let offeredTypes = offeredTypesByItem[itemIndex]
             // A screenshot arrives as both TIFF and PNG of the same picture, and the
             // TIFF is routinely ten times larger. Dropping it costs nothing — every
             // application that accepts an image accepts PNG — and it is the difference
@@ -853,28 +948,32 @@ enum ClipCapture {
             // advance nor cancellation. Therefore one provider allocation cannot be
             // prevented here; what this layer guarantees is that the bytes are counted
             // and released immediately, and that no later provider is invoked.
-            guard let data = candidate.item.data(
-                forType: NSPasteboard.PasteboardType(candidate.type)
-            ) else { continue }
+            let budgetOutcome: Outcome? = autoreleasepool {
+                guard let data = candidate.item.data(
+                    forType: NSPasteboard.PasteboardType(candidate.type)
+                ) else { return nil }
 
-            let (observedTotal, overflowed) = reduction.observedByteSize.addingReportingOverflow(data.count)
-            reduction.observedByteSize = overflowed ? Int.max : observedTotal
-            reduction.byteSize = reduction.observedByteSize
-            let overTypeBudget = data.count > typeLimit
-            let overTotalBudget = overflowed || reduction.observedByteSize > totalLimit
-            if overTypeBudget || overTotalBudget {
-                reduction.byteSizeIsLowerBound = candidateIndex + 1 < candidates.count
-                return budgetExceededOutcome(
-                    types: allTypes, offeredTypesByItem: offeredTypesByItem, buckets: buckets,
-                    rejected: (candidate.itemIndex, candidate.type, data), reduction: reduction
-                )
-            }
+                let (observedTotal, overflowed) = reduction.observedByteSize.addingReportingOverflow(data.count)
+                reduction.observedByteSize = overflowed ? Int.max : observedTotal
+                reduction.byteSize = reduction.observedByteSize
+                let overTypeBudget = data.count > typeLimit
+                let overTotalBudget = overflowed || reduction.observedByteSize > totalLimit
+                if overTypeBudget || overTotalBudget {
+                    reduction.byteSizeIsLowerBound = candidateIndex + 1 < candidates.count
+                    return budgetExceededOutcome(
+                        types: allTypes, offeredTypesByItem: offeredTypesByItem, buckets: buckets,
+                        rejected: (candidate.itemIndex, candidate.type, data), reduction: reduction
+                    )
+                }
 
-            guard ClipPasteboardTypePolicy.shouldPreserve(candidate.type, data: data) else {
-                reduction.truncated = true
-                continue
+                guard ClipPasteboardTypePolicy.shouldPreserve(candidate.type, data: data) else {
+                    reduction.truncated = true
+                    return nil
+                }
+                buckets[candidate.itemIndex][candidate.type] = data
+                return nil
             }
-            buckets[candidate.itemIndex][candidate.type] = data
+            if let budgetOutcome { return budgetOutcome }
         }
 
         var payload = compact(buckets)
@@ -922,8 +1021,7 @@ enum ClipCapture {
     private static func isRetainableAfterTruncation(_ type: String) -> Bool {
         // The value-dependent size/serialization check happens before a representation
         // enters `buckets`; reaching this point means its identifier is allow-listed.
-        ClipPasteboardTypePolicy.preferredPublicTypeIdentifiers.contains(type)
-            || ClipPasteboardTypePolicy.interoperablePrivateTypeIdentifiers.contains(type)
+        ClipPasteboardTypePolicy.isAllowListedIdentifier(type)
     }
 
     /// A stable, non-reversible identity. Metadata is always included; at most 16 KiB
@@ -933,7 +1031,13 @@ enum ClipCapture {
         rejected: (itemIndex: Int, type: String, data: Data)?, reduction: Reduction
     ) -> Data {
         var hasher = SHA256()
-        func add(_ value: String) { hasher.update(data: Data(value.utf8)); hasher.update(data: Data([0])) }
+        func add(_ value: String) {
+            var mutable = value
+            mutable.withUTF8 { bytes in
+                hasher.update(bufferPointer: UnsafeRawBufferPointer(bytes))
+            }
+            hasher.update(data: nulSeparator)
+        }
         add(kind.rawValue)
         add(String(reduction.observedByteSize))
         add(reduction.byteSizeIsLowerBound ? "lower-bound" : "exact")
@@ -947,12 +1051,12 @@ enum ClipCapture {
             add("observed:\(itemIndex):\(type):\(data.count)")
             guard sampleBudget > 0, !data.isEmpty else { return }
             let headCount = min(data.count, min(4 * 1024, sampleBudget))
-            hasher.update(data: Data(data.prefix(headCount)))
+            hasher.update(data: data.prefix(headCount))
             sampleBudget -= headCount
             let remaining = data.count - headCount
             guard remaining > 0, sampleBudget > 0 else { return }
             let tailCount = min(remaining, min(4 * 1024, sampleBudget))
-            hasher.update(data: Data(data.suffix(tailCount)))
+            hasher.update(data: data.suffix(tailCount))
             sampleBudget -= tailCount
         }
 
@@ -977,24 +1081,19 @@ enum ClipCapture {
         let fileURL = "public.file-url"
         let png = NSPasteboard.PasteboardType.png.rawValue
         let tiff = NSPasteboard.PasteboardType.tiff.rawValue
-        let plainText = Set([
-            NSPasteboard.PasteboardType.string.rawValue,
-            "public.utf8-plain-text",
-            "public.text",
-        ])
         let rtf = NSPasteboard.PasteboardType.rtf.rawValue
         let html = NSPasteboard.PasteboardType.html.rawValue
         let color = NSPasteboard.PasteboardType.color.rawValue
 
         if (offeredKind == .text || offeredKind == .richText || offeredKind == .url),
-           plainText.contains(type) {
+           plainTextTypes.contains(type) {
             return 0
         }
 
         switch offeredKind {
         case .files where type == fileURL: return 0
         case .image where type == png: return 0
-        case .image where ClipImageCodec.typeIdentifiers.contains(type): return 1
+        case .image where ClipImageCodec.typeIdentifierSet.contains(type): return 1
         case .color where type == color: return 0
         case .richText where type == rtf: return 1
         case .richText where type == html: return 2
@@ -1003,7 +1102,7 @@ enum ClipCapture {
 
         if type == fileURL { return 10 }
         if type == png { return 11 }
-        if plainText.contains(type) { return 12 }
+        if plainTextTypes.contains(type) { return 12 }
         if type == rtf { return 13 }
         if type == html { return 14 }
         if type == color { return 15 }
@@ -1013,7 +1112,7 @@ enum ClipCapture {
 
     private static func classify(_ types: Set<String>, payload: ClipPayload) -> ClipKind {
         if types.contains("public.file-url") { return .files }
-        if !types.isDisjoint(with: Set(ClipImageCodec.typeIdentifiers)) {
+        if !types.isDisjoint(with: ClipImageCodec.typeIdentifierSet) {
             return .image
         }
         if types.contains(NSPasteboard.PasteboardType.color.rawValue) { return .color }
@@ -1032,13 +1131,8 @@ enum ClipCapture {
     /// conversion belongs to `analyzePayloadOffMain`.
     private static func classificationText(from payload: ClipPayload) -> String? {
         let limit = 64 * 1024
-        let candidates = [
-            NSPasteboard.PasteboardType.string.rawValue,
-            "public.utf8-plain-text",
-            "public.text",
-        ]
         for item in payload {
-            for type in candidates {
+            for type in classificationTextTypes {
                 guard let data = item[type], data.count <= limit else { continue }
                 if let string = String(data: data, encoding: .utf8), !string.isEmpty {
                     return string
@@ -1054,7 +1148,7 @@ enum ClipCapture {
         guard !trimmed.isEmpty, !trimmed.contains(where: \.isWhitespace),
               let url = URL(string: trimmed), let scheme = url.scheme?.lowercased()
         else { return false }
-        return ["http", "https", "ftp", "mailto"].contains(scheme)
+        return urlSchemes.contains(scheme)
     }
 
     /// The kind a plain-text body classifies as, for an entry whose text was edited in
@@ -1074,6 +1168,13 @@ enum ClipCapture {
     /// to read everything it is given, and it runs on the main thread inside `insert`.
     private static let tagJSONLimit = 64 * 1024
 
+    private static let emailExpression = try! NSRegularExpression(
+        pattern: #"^[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}$"#
+    )
+    private static let phoneExpression = try! NSRegularExpression(
+        pattern: #"^\+?[0-9(][0-9 ()\-]{5,22}$"#
+    )
+
     /// What a piece of text looks like, or nothing when it looks like ordinary prose.
     ///
     /// Pure and order-dependent: the cheap, anchored, whole-string tests come first, so
@@ -1082,43 +1183,68 @@ enum ClipCapture {
     /// — a row wearing the wrong tag misdescribes its own content, which is worse than
     /// the plain row it replaced.
     static func contentTag(for text: String) -> ClipContentTag? {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
+        guard let start = text.firstIndex(where: { !$0.isWhitespace && !$0.isNewline }) else {
+            return nil
+        }
+        let end = text.lastIndex(where: { !$0.isWhitespace && !$0.isNewline }) ?? start
+        let trimmed = text[start...end]
 
         // Bounded before anything walks it: the caller's text can be megabytes, and
         // none of these tests mean anything past the first few kilobytes anyway.
-        let head = String(trimmed.prefix(tagScanLimit))
-        let singleLine = head.count == trimmed.count && !head.contains(where: \.isNewline)
+        let headEnd = trimmed.index(
+            trimmed.startIndex, offsetBy: tagScanLimit, limitedBy: trimmed.endIndex
+        ) ?? trimmed.endIndex
+        let head = trimmed[..<headEnd]
+        let headHasNewline = head.contains(where: \.isNewline)
+        let singleLine = headEnd == trimmed.endIndex && !headHasNewline
 
         if singleLine {
-            if matches(head, #"^[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}$"#) {
-                return .email
-            }
+            if isEmailLike(head) { return .email }
             if isPhoneLike(head) { return .phone }
             if isPathLike(head) { return .path }
         }
         if isJSONLike(trimmed) { return .json }
-        if isCodeLike(head) { return .code }
+        if isCodeLike(head, hasNewline: headHasNewline) { return .code }
         return nil
     }
 
-    private static func matches(_ string: String, _ pattern: String) -> Bool {
-        string.range(of: pattern, options: .regularExpression) != nil
+    private static func isEmailLike(_ line: Substring) -> Bool {
+        guard line.utf8.contains(UInt8(ascii: "@")),
+              line.utf8.contains(UInt8(ascii: ".")),
+              !line.contains(where: \.isWhitespace) else {
+            return false
+        }
+        let string = String(line)
+        return emailExpression.firstMatch(
+            in: string, range: NSRange(location: 0, length: string.utf16.count)
+        ) != nil
     }
 
     /// Deliberately loose — country codes, spaces, dashes and brackets are all how
     /// people actually write a number down — but held to a plausible count of digits so
     /// that a year, a price or an order number does not become a phone call.
-    private static func isPhoneLike(_ line: String) -> Bool {
-        guard matches(line, #"^\+?[0-9(][0-9 ()\-]{5,22}$"#) else { return false }
-        let digits = line.reduce(into: 0) { $0 += $1.isNumber ? 1 : 0 }
+    private static func isPhoneLike(_ line: Substring) -> Bool {
+        let utf8Count = line.utf8.count
+        guard (6...24).contains(utf8Count), let first = line.utf8.first else { return false }
+        guard first == UInt8(ascii: "+") || first == UInt8(ascii: "(")
+           || (first >= UInt8(ascii: "0") && first <= UInt8(ascii: "9")) else {
+            return false
+        }
+        let string = String(line)
+        guard phoneExpression.firstMatch(
+            in: string, range: NSRange(location: 0, length: string.utf16.count)
+        ) != nil else { return false }
+        var digits = 0
+        for byte in line.utf8 where byte >= UInt8(ascii: "0") && byte <= UInt8(ascii: "9") {
+            digits += 1
+        }
         return (7...20).contains(digits)
     }
 
     /// An absolute or home-relative path and nothing else. A path with a space in it is
     /// given up on rather than guessed at: the line would be indistinguishable from a
     /// sentence that happens to open with a slash.
-    private static func isPathLike(_ line: String) -> Bool {
+    private static func isPathLike(_ line: Substring) -> Bool {
         guard line.hasPrefix("/") || line.hasPrefix("~/") else { return false }
         guard line.count > 1, !line.contains(where: \.isWhitespace) else { return false }
         return true
@@ -1127,11 +1253,18 @@ enum ClipCapture {
     /// Parsed rather than pattern-matched: "starts with a brace" is true of far too much
     /// to badge anything on, and `JSONSerialization` is the only answer that is never
     /// wrong. Fragments are not accepted — a bare number is not what anyone means by it.
-    private static func isJSONLike(_ trimmed: String) -> Bool {
-        guard trimmed.hasPrefix("{") || trimmed.hasPrefix("[") else { return false }
-        let data = Data(trimmed.utf8)
-        guard data.count <= tagJSONLimit else { return false }
-        return (try? JSONSerialization.jsonObject(with: data)) != nil
+    private static func isJSONLike(_ trimmed: Substring) -> Bool {
+        guard trimmed.utf8.count <= tagJSONLimit else { return false }
+        let first = trimmed.utf8.first
+        let last = trimmed.utf8.last
+        guard (first == UInt8(ascii: "{") && last == UInt8(ascii: "}"))
+           || (first == UInt8(ascii: "[") && last == UInt8(ascii: "]")) else {
+            return false
+        }
+        return autoreleasepool {
+            let data = Data(trimmed.utf8)
+            return (try? JSONSerialization.jsonObject(with: data)) != nil
+        }
     }
 
     /// Markers that are on their own enough to call something code. Each one is either
@@ -1141,6 +1274,7 @@ enum ClipCapture {
         "#include", "#import ", "=>", "};", "func ", "def ", "function ", "fn ",
         "console.log", "printf(", "public static", "</", "/>", "::",
     ]
+    private static let strongCodeMarkerBytes: [[UInt8]] = strongCodeMarkers.map { Array($0.utf8) }
 
     /// Markers that are ordinary words elsewhere. Two of them together is the evidence;
     /// one on its own is a sentence about programming, not a program.
@@ -1148,19 +1282,55 @@ enum ClipCapture {
         "import ", "return ", "const ", "class ", "static ", "struct ", "if (", "for (",
         "while (", "() {", ");", "self.", "this.", "$(", "&&", "||", "!=", "==",
     ]
+    private static let weakCodeMarkerBytes: [[UInt8]] = weakCodeMarkers.map { Array($0.utf8) }
+
+    private static func utf8Buffer(
+        _ haystack: UnsafeBufferPointer<UInt8>, contains needle: [UInt8]
+    ) -> Bool {
+        let needleCount = needle.count
+        guard needleCount > 0, haystack.count >= needleCount,
+              let hBase = haystack.baseAddress else { return false }
+        return needle.withUnsafeBufferPointer { nBuf in
+            guard let nBase = nBuf.baseAddress else { return false }
+            let firstByte = Int32(nBase[0])
+            let lastStart = haystack.count - needleCount
+            var offset = 0
+            while offset <= lastStart {
+                guard let found = memchr(
+                    hBase.advanced(by: offset), firstByte, lastStart - offset + 1
+                ) else {
+                    return false
+                }
+                let pos = Int(bitPattern: found) - Int(bitPattern: hBase)
+                if needleCount == 1
+                    || memcmp(hBase.advanced(by: pos + 1), nBase.advanced(by: 1), needleCount - 1) == 0 {
+                    return true
+                }
+                offset = pos + 1
+            }
+            return false
+        }
+    }
 
     /// Multi-line only, on purpose. A single line carrying one of these is far more
     /// often a sentence quoting an identifier than it is a program, and the tag has
     /// nothing to offer a one-liner anyway — the row already shows the whole of it.
-    private static func isCodeLike(_ text: String) -> Bool {
-        guard text.contains(where: \.isNewline) else { return false }
-        if strongCodeMarkers.contains(where: text.contains) { return true }
-        var hits = 0
-        for marker in weakCodeMarkers where text.contains(marker) {
-            hits += 1
-            if hits >= 2 { return true }
+    private static func isCodeLike(_ slice: Substring, hasNewline: Bool) -> Bool {
+        guard hasNewline else { return false }
+        var text = String(slice)
+        return text.withUTF8 { haystack in
+            for marker in strongCodeMarkerBytes {
+                if utf8Buffer(haystack, contains: marker) { return true }
+            }
+            var hits = 0
+            for marker in weakCodeMarkerBytes {
+                if utf8Buffer(haystack, contains: marker) {
+                    hits += 1
+                    if hits >= 2 { return true }
+                }
+            }
+            return false
         }
-        return false
     }
 
     static func plainText(_ items: [NSPasteboardItem]) -> String? {
@@ -1178,15 +1348,8 @@ enum ClipCapture {
     /// uses this one and accepts that an RTF-only entry from before the upgrade stays
     /// searchable by its preview alone.
     static func plainTextOnly(from payload: ClipPayload) -> String? {
-        let candidates = [
-            NSPasteboard.PasteboardType.string.rawValue,
-            "public.utf8-plain-text",
-            "public.utf16-external-plain-text",
-            "public.utf16-plain-text",
-            "public.text",
-        ]
         for item in payload {
-            for type in candidates {
+            for type in plainTextOnlyTypes {
                 if let data = item[type], let string = decodeText(data, type: type),
                    !string.isEmpty {
                     return string
@@ -1203,17 +1366,21 @@ enum ClipCapture {
         for item in payload {
             if let data = item[NSPasteboard.PasteboardType.rtf.rawValue],
                data.count <= ClipPasteboardTypePolicy.maximumRichTextBytes,
-               let attributed = NSAttributedString(rtf: data, documentAttributes: nil) {
-                return boundedStyledString(attributed.string)
+               let string: String = autoreleasepool(invoking: {
+                   NSAttributedString(rtf: data, documentAttributes: nil)?.string
+               }) {
+                return boundedStyledString(string)
             }
             if let data = item[NSPasteboard.PasteboardType.html.rawValue],
                data.count <= ClipPasteboardTypePolicy.maximumRichTextBytes,
-               let attributed = try? NSAttributedString(
-                   data: data,
-                   options: [.documentType: NSAttributedString.DocumentType.html],
-                   documentAttributes: nil
-               ) {
-                return boundedStyledString(attributed.string)
+               let string: String = autoreleasepool(invoking: {
+                   (try? NSAttributedString(
+                       data: data,
+                       options: [.documentType: NSAttributedString.DocumentType.html],
+                       documentAttributes: nil
+                   ))?.string
+               }) {
+                return boundedStyledString(string)
             }
         }
         return nil

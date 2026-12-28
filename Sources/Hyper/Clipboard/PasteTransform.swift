@@ -69,15 +69,87 @@ enum PasteTransform: String, CaseIterable, Identifiable {
             // Two or more line breaks — with only blanks between them, which is what a
             // "blank" line really is — become one blank line. A single break is left
             // alone, so paragraphs keep their shape.
-            return text.replacingOccurrences(
-                of: "(\\r\\n|\\r|\\n)[ \\t]*((\\r\\n|\\r|\\n)[ \\t]*)+",
-                with: "\n\n",
-                options: .regularExpression
-            )
+            return Self.collapseBlankLines(in: text)
         case .singleLine:
-            return text
-                .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
+            return Self.collapseToSingleLine(text)
         }
+    }
+
+    private static func collapseBlankLines(in text: String) -> String {
+        guard !text.isEmpty else { return "" }
+        let utf8 = text.utf8
+        let end = utf8.endIndex
+        var output: [UInt8]?
+        var copiedUpTo = utf8.startIndex
+        var index = utf8.startIndex
+
+        while index < end {
+            let byte = utf8[index]
+            guard byte == 0x0A || byte == 0x0D else {
+                index = utf8.index(after: index)
+                continue
+            }
+
+            let runStart = index
+            var scan = index
+            var breakCount = 0
+
+            while scan < end {
+                let current = utf8[scan]
+                if current == 0x0D {
+                    scan = utf8.index(after: scan)
+                    if scan < end, utf8[scan] == 0x0A {
+                        scan = utf8.index(after: scan)
+                    }
+                    breakCount += 1
+                } else if current == 0x0A {
+                    scan = utf8.index(after: scan)
+                    breakCount += 1
+                } else {
+                    break
+                }
+                while scan < end, utf8[scan] == 0x20 || utf8[scan] == 0x09 {
+                    scan = utf8.index(after: scan)
+                }
+            }
+
+            if breakCount >= 2 {
+                if output == nil {
+                    var buffer: [UInt8] = []
+                    buffer.reserveCapacity(utf8.count)
+                    output = buffer
+                }
+                output!.append(contentsOf: utf8[copiedUpTo..<runStart])
+                output!.append(0x0A)
+                output!.append(0x0A)
+                copiedUpTo = scan
+            }
+            index = scan
+        }
+
+        guard var output else { return text }
+        output.append(contentsOf: utf8[copiedUpTo..<end])
+        return String(decoding: output, as: UTF8.self)
+    }
+
+    private static func collapseToSingleLine(_ text: String) -> String {
+        guard !text.isEmpty else { return "" }
+        var out = ""
+        out.reserveCapacity(text.utf8.count)
+        var hasContent = false
+        var pendingSpace = false
+        for character in text {
+            if character.isWhitespace {
+                if hasContent { pendingSpace = true }
+                continue
+            }
+            if pendingSpace {
+                out.append(" ")
+                pendingSpace = false
+            }
+            out.append(character)
+            hasContent = true
+        }
+        return out
     }
 }

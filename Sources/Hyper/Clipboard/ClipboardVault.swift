@@ -85,11 +85,23 @@ final class ClipboardVault: @unchecked Sendable {
         var pendingIndexHash: String? = nil
     }
 
+    private struct PendingIndexCommitCache {
+        let epoch: UInt64
+        let plaintext: Data
+        let hash: String
+    }
+
     private let provider: ClipboardVaultKeyProviding
     private let lock = NSLock()
+    private let trustEncoder: JSONEncoder = {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        return encoder
+    }()
     private var key: SymmetricKey?
     private var rawKey: Data?
     private var trust: TrustState?
+    private var pendingCommitCache: PendingIndexCommitCache?
     private var accessState: ClipboardVaultAccessState = .readOnlyRecovery(.keychainUnavailable)
 
     init(provider: ClipboardVaultKeyProviding = KeyBrokerClipboardVaultKeyProvider()) {
@@ -114,6 +126,7 @@ final class ClipboardVault: @unchecked Sendable {
 
     @discardableResult
     func prepare(library: ClipboardVaultLibraryDisposition) -> ClipboardVaultAccessState {
+        lock.withLock { pendingCommitCache = nil }
         do {
             let decodedTrust: TrustState?
             if let data = try provider.loadTrustState() {
@@ -208,6 +221,7 @@ final class ClipboardVault: @unchecked Sendable {
         guard isReady, var current = lock.withLock({ trust }) else {
             throw ClipboardVaultError.notReady(recoveryReason())
         }
+        if current.phase == .initialized { return }
         current.phase = .initialized
         try persistTrust(current)
     }
@@ -215,17 +229,23 @@ final class ClipboardVault: @unchecked Sendable {
     /// v2 authenticates the complete header, including its canonical role/path/UUID.
     func seal(_ plaintext: Data, context: String = "test/default") throws -> Data {
         let key = try encryptionKey()
-        let contextData = Data(context.utf8)
-        guard !contextData.isEmpty, contextData.count <= Int(UInt16.max) else {
+        let contextCount = context.utf8.count
+        guard contextCount > 0, contextCount <= Int(UInt16.max) else {
             throw ClipboardVaultError.invalidEnvelope
         }
-        var length = UInt16(contextData.count).bigEndian
-        var header = Self.magic + Data([UInt8(Self.formatVersion)])
-        withUnsafeBytes(of: &length) { header.append(contentsOf: $0) }
-        header.append(contextData)
-        let box = try AES.GCM.seal(plaintext, using: key, authenticating: header)
-        guard let combined = box.combined else { throw ClipboardVaultError.invalidEnvelope }
-        return header + combined
+        let headerCount = Self.magic.count + 3 + contextCount
+        var envelope = Data(capacity: headerCount + 12 + plaintext.count + 16)
+        envelope.append(Self.magic)
+        envelope.append(UInt8(Self.formatVersion))
+        envelope.append(UInt8((contextCount >> 8) & 0xFF))
+        envelope.append(UInt8(contextCount & 0xFF))
+        envelope.append(contentsOf: context.utf8)
+
+        let box = try AES.GCM.seal(plaintext, using: key, authenticating: envelope)
+        envelope.append(contentsOf: box.nonce)
+        envelope.append(box.ciphertext)
+        envelope.append(box.tag)
+        return envelope
     }
 
     func open(_ envelope: Data, context expectedContext: String = "test/default") throws -> Data {
@@ -307,9 +327,16 @@ final class ClipboardVault: @unchecked Sendable {
         default: role = components.first.map(String.init) ?? "unknown"
         }
         let id: String
-        if components.count > 1 {
-            id = URL(fileURLWithPath: String(components.last!))
-                .deletingPathExtension().lastPathComponent.lowercased()
+        if components.count > 1, let last = components.last {
+            let stem: Substring
+            if let dot = last.lastIndex(of: "."),
+               dot > last.startIndex,
+               last.index(after: dot) < last.endIndex {
+                stem = last[..<dot]
+            } else {
+                stem = last
+            }
+            id = stem.lowercased()
         } else {
             id = "-"
         }
@@ -329,19 +356,33 @@ final class ClipboardVault: @unchecked Sendable {
     }
 
     func beginIndexCommit(epoch: UInt64, plaintext: Data) throws {
+        lock.withLock { pendingCommitCache = nil }
         guard isReady, var current = lock.withLock({ trust }), current.phase == .initialized else {
             throw ClipboardVaultError.notReady(recoveryReason())
         }
+        let hash = Self.plaintextHash(plaintext)
         current.pendingIndexEpoch = epoch
-        current.pendingIndexHash = Self.plaintextHash(plaintext)
+        current.pendingIndexHash = hash
         try persistTrust(current)
+        let cached = PendingIndexCommitCache(epoch: epoch, plaintext: plaintext, hash: hash)
+        lock.withLock { pendingCommitCache = cached }
     }
 
     func completeIndexCommit(epoch: UInt64, plaintext: Data) throws {
+        let cached = lock.withLock { () -> PendingIndexCommitCache? in
+            let value = pendingCommitCache
+            pendingCommitCache = nil
+            return value
+        }
         guard isReady, var current = lock.withLock({ trust }) else {
             throw ClipboardVaultError.notReady(recoveryReason())
         }
-        let hash = Self.plaintextHash(plaintext)
+        let hash: String
+        if let cached, cached.epoch == epoch, cached.plaintext == plaintext {
+            hash = cached.hash
+        } else {
+            hash = Self.plaintextHash(plaintext)
+        }
         guard current.pendingIndexEpoch == epoch, current.pendingIndexHash == hash else {
             throw ClipboardVaultError.indexCommitMismatch
         }
@@ -384,9 +425,8 @@ final class ClipboardVault: @unchecked Sendable {
     }
 
     private func persistTrust(_ newValue: TrustState) throws {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
-        try provider.storeTrustState(encoder.encode(newValue))
+        let encoded = try lock.withLock { try trustEncoder.encode(newValue) }
+        try provider.storeTrustState(encoded)
         lock.withLock { trust = newValue }
     }
 
@@ -415,7 +455,10 @@ final class ClipboardVault: @unchecked Sendable {
 
     private func setReady() { lock.withLock { accessState = .ready } }
     private func setRecovery(_ reason: ClipboardVaultRecoveryReason) {
-        lock.withLock { accessState = .readOnlyRecovery(reason) }
+        lock.withLock {
+            accessState = .readOnlyRecovery(reason)
+            pendingCommitCache = nil
+        }
     }
 }
 
@@ -430,7 +473,10 @@ private final class KeyBrokerClipboardVaultKeyProvider: ClipboardVaultKeyProvidi
     let service = HyperKeyBrokerAccounts.service
     let account = HyperKeyBrokerAccounts.key
     private let lock = NSLock()
+    private let encoder = JSONEncoder()
+    private let decoder = JSONDecoder()
     private var validatedHelperURL: URL?
+    private var cachedRequirement: SecRequirement?
 
     func loadKey() throws -> Data? { try request(.loadKey) }
     func createKey() throws -> Data {
@@ -449,7 +495,7 @@ private final class KeyBrokerClipboardVaultKeyProvider: ClipboardVaultKeyProvidi
     ) throws -> Data? {
         try lock.withLock {
             let helper = try validatedHelperLocked()
-            let encoded = try JSONEncoder().encode(HyperKeyBrokerRequest(
+            let encoded = try encoder.encode(HyperKeyBrokerRequest(
                 operation: operation,
                 valueBase64: value?.base64EncodedString()
             ))
@@ -466,7 +512,7 @@ private final class KeyBrokerClipboardVaultKeyProvider: ClipboardVaultKeyProvidi
             process.standardError = FileHandle.nullDevice
             try process.run()
             do {
-                try validateRunningHelper(process, expectedURL: helper)
+                try validateRunningHelperLocked(process, expectedURL: helper)
             } catch {
                 try? input.fileHandleForWriting.close()
                 process.terminate()
@@ -479,7 +525,7 @@ private final class KeyBrokerClipboardVaultKeyProvider: ClipboardVaultKeyProvidi
             process.waitUntilExit()
             guard process.terminationStatus == EXIT_SUCCESS,
                   responseData.count <= 128 * 1024,
-                  let response = try? JSONDecoder().decode(
+                  let response = try? decoder.decode(
                     HyperKeyBrokerResponse.self, from: responseData
                   ), response.error == nil else {
                 throw ClipboardVaultError.keychain(errSecAuthFailed)
@@ -492,6 +538,19 @@ private final class KeyBrokerClipboardVaultKeyProvider: ClipboardVaultKeyProvidi
             }
             return nil
         }
+    }
+
+    private func helperSecRequirementLocked() throws -> SecRequirement {
+        if let cachedRequirement { return cachedRequirement }
+        var requirement: SecRequirement?
+        let status = SecRequirementCreateWithString(
+            Self.helperRequirement as CFString, [], &requirement
+        )
+        guard status == errSecSuccess, let requirement else {
+            throw ClipboardVaultError.keychain(status)
+        }
+        cachedRequirement = requirement
+        return requirement
     }
 
     private func validatedHelperLocked() throws -> URL {
@@ -511,25 +570,27 @@ private final class KeyBrokerClipboardVaultKeyProvider: ClipboardVaultKeyProvidi
         guard status == errSecSuccess, let code else {
             throw ClipboardVaultError.keychain(status)
         }
-        var requirement: SecRequirement?
-        status = SecRequirementCreateWithString(
-            Self.helperRequirement as CFString, [], &requirement
-        )
-        guard status == errSecSuccess, let requirement else {
-            throw ClipboardVaultError.keychain(status)
-        }
+        let requirement = try helperSecRequirementLocked()
         status = SecStaticCodeCheckValidity(code, [], requirement)
         guard status == errSecSuccess else { throw ClipboardVaultError.keychain(status) }
         validatedHelperURL = helper
         return helper
     }
 
-    private func validateRunningHelper(_ process: Process, expectedURL: URL) throws {
+    private func validateRunningHelperLocked(_ process: Process, expectedURL: URL) throws {
         let pid = process.processIdentifier
-        var pathBuffer = [CChar](repeating: 0, count: 4 * 1024)
-        let count = proc_pidpath(pid, &pathBuffer, UInt32(pathBuffer.count))
-        guard count > 0 else { throw ClipboardVaultError.keychain(errSecAuthFailed) }
-        let actual = URL(fileURLWithPath: String(cString: pathBuffer))
+        let pathString: String = try withUnsafeTemporaryAllocation(
+            of: CChar.self, capacity: 4 * 1024
+        ) { buffer in
+            guard let base = buffer.baseAddress else {
+                throw ClipboardVaultError.keychain(errSecAuthFailed)
+            }
+            let count = proc_pidpath(pid, base, UInt32(buffer.count))
+            guard count > 0 else { throw ClipboardVaultError.keychain(errSecAuthFailed) }
+            buffer[min(Int(count), buffer.count - 1)] = 0
+            return String(cString: base)
+        }
+        let actual = URL(fileURLWithPath: pathString)
             .resolvingSymlinksInPath().standardizedFileURL
         guard actual == expectedURL else { throw ClipboardVaultError.keychain(errSecAuthFailed) }
 
@@ -539,13 +600,7 @@ private final class KeyBrokerClipboardVaultKeyProvider: ClipboardVaultKeyProvidi
         guard status == errSecSuccess, let code else {
             throw ClipboardVaultError.keychain(status)
         }
-        var requirement: SecRequirement?
-        status = SecRequirementCreateWithString(
-            Self.helperRequirement as CFString, [], &requirement
-        )
-        guard status == errSecSuccess, let requirement else {
-            throw ClipboardVaultError.keychain(status)
-        }
+        let requirement = try helperSecRequirementLocked()
         status = SecCodeCheckValidity(code, [], requirement)
         guard status == errSecSuccess else { throw ClipboardVaultError.keychain(status) }
     }
