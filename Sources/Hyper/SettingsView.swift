@@ -23,12 +23,7 @@ struct SettingsView: View {
 /// rather than sitting beside them.
 private struct OnboardingView: View {
     @ObservedObject var model: SettingsModel
-
-    private var karabinerInstalled: Bool {
-        FileManager.default.fileExists(
-            atPath: "/Library/Application Support/org.pqrs/Karabiner-Elements"
-        )
-    }
+    @State private var karabinerInstalled = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -96,6 +91,11 @@ private struct OnboardingView: View {
             .padding(.bottom, 20)
         }
         .frame(maxWidth: .infinity)
+        .onAppear {
+            karabinerInstalled = FileManager.default.fileExists(
+                atPath: "/Library/Application Support/org.pqrs/Karabiner-Elements"
+            )
+        }
     }
 
     private func stepRow(_ number: Int, _ text: String) -> some View {
@@ -784,8 +784,9 @@ private struct AppPickerSheet: View {
                     Spacer()
                 }
             } else {
+                let pickedSet = model[keyPath: picked]
                 List(results) { app in
-                    AppPickerRow(app: app, alreadyBound: model[keyPath: picked].contains(app.target))
+                    AppPickerRow(app: app, alreadyBound: pickedSet.contains(app.target))
                         .contentShape(Rectangle())
                         .onTapGesture { add(app) }
                         .listRowInsets(EdgeInsets(top: 4, leading: 12, bottom: 4, trailing: 12))
@@ -829,7 +830,8 @@ private struct AppPickerRow: View {
 
     var body: some View {
         HStack(spacing: 10) {
-            Image(nsImage: app.icon)
+            // Read from the shared cache without mutating `.size` on the cached NSImage.
+            Image(nsImage: AppIconCache.shared.fileIcon(path: app.url.path))
                 .resizable()
                 .frame(width: 26, height: 26)
             Text(app.name)

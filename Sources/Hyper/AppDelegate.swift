@@ -12,11 +12,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var configError: String?
     private var clipboardNotice: String?
     private var savingConfig = false
+    private var clearSavingConfigWorkItem: DispatchWorkItem?
     private var updateTimer: Timer?
     private(set) var updateStatus: String?
-    /// Throttle state for the download progress readout; see `showDownloadProgress`.
-    private var lastProgressFraction: Double = -1
-    private var lastProgressShownAt = Date.distantPast
+    private var lastFrontmostBundleID: String?
+    private var lastTapHealthProbeAt: CFAbsoluteTime = 0
+
+    /// Cached within a single menu-open / permission-check call stack so opening the menu
+    /// never repeats `AXIsProcessTrusted()` or `CGEvent.tapIsEnabled` IPCs. Never stored
+    /// across events.
+    private struct TapStatusSnapshot {
+        let trusted: Bool
+        let healthy: Bool
+    }
+
+    private static let pauseResumeFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.doesRelativeDateFormatting = true
+        formatter.dateStyle = .short
+        formatter.timeStyle = .short
+        return formatter
+    }()
+
+    private static let bindingParagraphStyle: NSParagraphStyle = {
+        let paragraph = NSMutableParagraphStyle()
+        // One tab stop, so the names line up however wide the key label is.
+        paragraph.tabStops = [NSTextTab(textAlignment: .left, location: 96, options: [:])]
+        return paragraph
+    }()
 
     /// Whether the status item's menu is on screen right now, and whether what it holds
     /// has gone stale since it was built. See `refreshMenu`.
@@ -54,7 +77,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         observeAccessibilityChanges()
         installSignalHandlers()
 
-        AppLauncher.shared.updateFrontmost(NSWorkspace.shared.frontmostApplication)
+        let frontmost = NSWorkspace.shared.frontmostApplication
+        AppLauncher.shared.updateFrontmost(frontmost)
+        lastFrontmostBundleID = frontmost?.bundleIdentifier
         // The panel's own ☾/☀ button is a setting like any other and belongs in the
         // configuration file, but the panel has no business knowing where that file is.
         ClipboardManager.shared.panelSettingsWriter = { [weak self] clipboard in
@@ -166,16 +191,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// Starts the tap if allowed. Everything that could change the answer — the
     /// accessibility database changing, the user coming back from System Settings,
     /// opening the menu — calls back in here. Nothing polls.
-    private func startTapIfPermitted() {
-        if Permissions.isTrusted {
+    private func startTapIfPermitted(
+        knownTrusted: Bool? = nil, knownTapHealthy: Bool? = nil
+    ) {
+        let trusted = knownTrusted ?? Permissions.isTrusted
+        let healthy: Bool
+        if trusted {
             // `isHealthy`, not `isRunning`: a tap that exists but was disabled by the
             // system delivers nothing, and only a rebuild brings it back.
-            if !HyperTap.shared.isHealthy { _ = HyperTap.shared.start() }
+            let currentlyHealthy = knownTapHealthy ?? HyperTap.shared.isHealthy
+            lastTapHealthProbeAt = CFAbsoluteTimeGetCurrent()
+            healthy = currentlyHealthy ? true : HyperTap.shared.start()
         } else {
+            healthy = false
             log.info("accessibility permission not granted yet")
         }
-        refreshMenu()
-        settingsWindow?.refreshStatus()
+        let snapshot = TapStatusSnapshot(trusted: trusted, healthy: healthy)
+        refreshMenu(status: snapshot)
+        if let settingsWindow, !settingsWindow.isClosing {
+            settingsWindow.refreshStatus(trusted: trusted, tapRunning: healthy)
+        }
     }
 
     private func observeAccessibilityChanges() {
@@ -220,8 +255,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         ) { [weak self] note in
             let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
             AppLauncher.shared.updateFrontmost(app)
-            // Coming back from System Settings is the usual way permission gets granted.
-            if !HyperTap.shared.isHealthy { self?.startTapIfPermitted() }
+            guard let self else { return }
+            let previousBundleID = self.lastFrontmostBundleID
+            self.lastFrontmostBundleID = app?.bundleIdentifier
+
+            let returnedFromSettings = previousBundleID == "com.apple.systempreferences"
+                || previousBundleID == "com.apple.Settings"
+            let now = CFAbsoluteTimeGetCurrent()
+            let probeDue = now - self.lastTapHealthProbeAt >= 30
+
+            // Coming back from System Settings is the usual way permission gets granted;
+            // otherwise avoid synchronous WindowServer IPC on every application switch.
+            guard !HyperTap.shared.hasTapPort || returnedFromSettings || probeDue else { return }
+            self.lastTapHealthProbeAt = now
+            let healthy = HyperTap.shared.hasTapPort ? HyperTap.shared.isHealthy : false
+            if !healthy {
+                self.startTapIfPermitted(knownTapHealthy: false)
+            }
         }
 
         let distributed = DistributedNotificationCenter.default()
@@ -257,6 +307,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         updateTimer = Timer.scheduledTimer(withTimeInterval: 24 * 3600, repeats: true) { [weak self] _ in
             self?.checkForUpdates(userInitiated: false)
         }
+        updateTimer?.tolerance = 3600
     }
 
     func checkForUpdates(userInitiated: Bool) {
@@ -269,7 +320,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             case .available(let release):
                 self.setUpdateStatus("发现新版本 \(release.version)")
                 // On a quiet launch, show availability in the menu without taking focus.
-                if userInitiated || self.settingsWindow != nil {
+                let settingsOpen = !(self.settingsWindow?.isClosing ?? true)
+                    && self.settingsWindow?.window?.isVisible == true
+                if userInitiated || settingsOpen {
                     self.promptForUpdate(release)
                 }
             case .failed(let message):
@@ -333,8 +386,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func startDownload(_ release: Release) {
-        lastProgressFraction = -1
-        lastProgressShownAt = .distantPast
         setUpdateStatus("正在下载 \(release.version)…")
         Updater.shared.downloadAndInstall(release) { [weak self] fraction, bytes in
             self?.showDownloadProgress(release, fraction: fraction, bytesWritten: bytes)
@@ -346,22 +397,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    /// Every status change rebuilds the whole menu, and a download reports progress
-    /// many times a second — only redraw on a change someone could actually see.
+    /// Progress is already throttled off the main thread in `Updater.DownloadDelegate`.
     private func showDownloadProgress(_ release: Release, fraction: Double?, bytesWritten: Int64) {
-        let now = Date()
         guard let fraction else {
             // No content length: elapsed volume is the only honest thing to show.
-            guard now.timeIntervalSince(lastProgressShownAt) >= 0.5 else { return }
-            lastProgressShownAt = now
             let size = ByteCountFormatter.string(fromByteCount: bytesWritten, countStyle: .file)
             setUpdateStatus("正在下载 \(release.version)… \(size)")
             return
         }
-        guard fraction - lastProgressFraction >= 0.01
-                || now.timeIntervalSince(lastProgressShownAt) >= 0.5 else { return }
-        lastProgressFraction = fraction
-        lastProgressShownAt = now
         setUpdateStatus("正在下载 \(release.version)… \(Int(fraction * 100))%")
     }
 
@@ -386,7 +429,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func setUpdateStatus(_ text: String?) {
         updateStatus = text
         refreshMenu()
-        settingsWindow?.refreshStatus()
+        if let settingsWindow, !settingsWindow.isClosing {
+            settingsWindow.refreshStatus()
+        }
     }
 
     // MARK: - Config
@@ -400,10 +445,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         configError = nil
         let previous = HyperTap.shared.config
+        let bindingsChanged = previous.activeProfileID != config.activeProfileID
+            || !Config.bindingNamesEqual(previous.bindingNames, config.bindingNames)
         logEnabledChange(from: previous, to: config, source: "config file")
-        if previous.activeProfileID != config.activeProfileID
-            || previous.bindingNames.map({ [$0.key, $0.target] })
-                != config.bindingNames.map({ [$0.key, $0.target] })
+        if bindingsChanged
             // Pausing can land mid-hold, and a paused tap will not deliver the key-up
             // that would have cleared it. `toggleEnabled` already does this; the settings
             // window and the config-file watcher reach the same switch by other routes.
@@ -414,8 +459,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             HyperTap.shared.resetState()
         }
         HyperTap.shared.config = config
-        AppLauncher.shared.invalidateCache()
-        bindingDisplayCache.removeAll()
+        if bindingsChanged {
+            AppLauncher.shared.invalidateCache()
+            bindingDisplayCache.removeAll()
+        }
         ClipboardManager.shared.apply(config.clipboard, applicationEnabled: config.enabled)
         log.info("config loaded: \(config.bindings.count) bindings")
         refreshMenu()
@@ -425,6 +472,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// watcher, which would reload what we already have.
     @discardableResult
     func saveConfig(_ config: Config) -> Bool {
+        clearSavingConfigWorkItem?.cancel()
+        clearSavingConfigWorkItem = nil
         savingConfig = true
         guard ConfigStore.save(config) else {
             savingConfig = false
@@ -433,20 +482,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return false
         }
         let previous = HyperTap.shared.config
+        let bindingsChanged = previous.activeProfileID != config.activeProfileID
+            || !Config.bindingNamesEqual(previous.bindingNames, config.bindingNames)
+        let clipboardChanged = previous.clipboard != config.clipboard
+            || previous.enabled != config.enabled
         logEnabledChange(from: previous, to: config, source: "settings")
-        if previous.activeProfileID != config.activeProfileID
-            || previous.bindingNames.map({ [$0.key, $0.target] })
-                != config.bindingNames.map({ [$0.key, $0.target] })
-            || (previous.enabled && !config.enabled) {
+        if bindingsChanged || (previous.enabled && !config.enabled) {
             HyperTap.shared.resetState()
         }
         HyperTap.shared.config = config
-        AppLauncher.shared.invalidateCache()
-        bindingDisplayCache.removeAll()
-        ClipboardManager.shared.apply(config.clipboard, applicationEnabled: config.enabled)
+        if bindingsChanged {
+            AppLauncher.shared.invalidateCache()
+            bindingDisplayCache.removeAll()
+        }
+        if clipboardChanged {
+            ClipboardManager.shared.apply(config.clipboard, applicationEnabled: config.enabled)
+        }
         configError = nil
         refreshMenu()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self.savingConfig = false }
+        let workItem = DispatchWorkItem { [weak self] in
+            self?.savingConfig = false
+            self?.clearSavingConfigWorkItem = nil
+        }
+        clearSavingConfigWorkItem = workItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: workItem)
         return true
     }
 
@@ -485,8 +544,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // unconditionally. Marking it before the permission re-check also means that
         // check's own refresh does the rebuild instead of doubling it.
         menuNeedsRebuild = true
-        if Permissions.isTrusted, !HyperTap.shared.isHealthy { startTapIfPermitted() }
-        if menuNeedsRebuild { rebuildMenu() }
+        let trusted = Permissions.isTrusted
+        let healthy = trusted ? HyperTap.shared.isHealthy : false
+        if trusted { lastTapHealthProbeAt = CFAbsoluteTimeGetCurrent() }
+        if trusted, !healthy {
+            startTapIfPermitted(knownTrusted: true, knownTapHealthy: false)
+        }
+        if menuNeedsRebuild {
+            rebuildMenu(status: TapStatusSnapshot(trusted: trusted, healthy: healthy))
+        }
     }
 
     func menuDidClose(_ menu: NSMenu) {
@@ -500,7 +566,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// download — all of it invisible while the menu is closed, and thrown away by the
     /// unconditional rebuild in `menuWillOpen` anyway. So a closed menu only remembers
     /// that it drifted.
-    private func refreshMenu() {
+    private func refreshMenu(status: TapStatusSnapshot? = nil) {
         // The badge sits on the status item itself, not in the menu, so it stays live
         // whether or not anything is on screen.
         refreshStatusItemBadge()
@@ -508,26 +574,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             menuNeedsRebuild = true
             return
         }
-        rebuildMenu()
+        rebuildMenu(status: status)
     }
 
-    private func rebuildMenu() {
+    private func rebuildMenu(status: TapStatusSnapshot? = nil) {
         guard let menu = statusItem?.menu else { return }
         menuNeedsRebuild = false
         menu.removeAllItems()
 
         let config = HyperTap.shared.config
-        let status: String
-        if !Permissions.isTrusted {
-            status = "⚠️ 需要「辅助功能」权限"
-        } else if !HyperTap.shared.isHealthy {
-            status = "⚠️ 事件监听未启动"
-        } else if !config.enabled {
-            status = "已暂停"
+        let trusted = status?.trusted ?? Permissions.isTrusted
+        let healthy: Bool
+        if let status {
+            healthy = status.healthy
+        } else if trusted {
+            healthy = HyperTap.shared.isHealthy
+            lastTapHealthProbeAt = CFAbsoluteTimeGetCurrent()
         } else {
-            status = "运行中"
+            healthy = false
         }
-        menu.addItem(disabledItem("Hyper \(Hyper.version) — \(status)"))
+
+        let statusText: String
+        if !trusted {
+            statusText = "⚠️ 需要「辅助功能」权限"
+        } else if !healthy {
+            statusText = "⚠️ 事件监听未启动"
+        } else if !config.enabled {
+            statusText = "已暂停"
+        } else {
+            statusText = "运行中"
+        }
+        menu.addItem(disabledItem("Hyper \(Hyper.version) — \(statusText)"))
 
         if config.profiles.count > 1 {
             let profileItem = NSMenuItem(
@@ -551,7 +628,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             menu.addItem(profileItem)
         }
 
-        if !Permissions.isTrusted {
+        if !trusted {
             menu.addItem(item("授予「辅助功能」权限…", #selector(grantPermission)))
         }
         if let configError {
@@ -580,11 +657,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             menu.addItem(item("剪贴板历史…", #selector(openClipboardPanel)))
             if let pause = ClipboardManager.shared.pauseState {
                 menu.addItem(disabledItem("剪贴板记录已暂停 · \(pause.reason.label)"))
-                let formatter = DateFormatter()
-                formatter.doesRelativeDateFormatting = true
-                formatter.dateStyle = .short
-                formatter.timeStyle = .short
-                menu.addItem(disabledItem("自动恢复：\(formatter.string(from: pause.resumesAt))"))
+                menu.addItem(disabledItem(
+                    "自动恢复：\(Self.pauseResumeFormatter.string(from: pause.resumesAt))"
+                ))
                 menu.addItem(item("立即恢复剪贴板记录", #selector(resumeClipboardCapture)))
             } else {
                 let pauseItem = NSMenuItem(
@@ -623,16 +698,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // MARK: - Menu bar / bindings
 
-    /// Name for one binding target, plus whether it can be launched at all.
+    /// Name, launch availability, and pre-sized 16pt menu icon for one binding target.
     ///
-    /// No icon: those come from `AppIconCache`, which already memoises exactly these
-    /// lookups for the clipboard panel — a third private image cache next to it would
-    /// only pay for the same `.icns` decode twice.
+    /// Icons are sourced from `AppIconCache` using the already-resolved file path (avoiding
+    /// a second `urlForApplication` LaunchServices lookup), copied once to 16pt so the
+    /// shared cache image stays untouched, and cached until bindings change.
     private struct BindingDisplay {
         let name: String
         /// False when the application is not installed. The row is still listed — a
         /// binding that quietly disappeared would be harder to notice than a grey one.
         let available: Bool
+        let menuIcon: NSImage?
     }
 
     /// LaunchServices lookups are not free, and the menu is rebuilt on every open.
@@ -651,7 +727,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let url: URL?
         switch LaunchTarget(rawValue: target) {
         case .action(let action):
-            return BindingDisplay(name: action.displayName, available: true)
+            return BindingDisplay(
+                name: action.displayName,
+                available: true,
+                menuIcon: symbolIcon(action.symbolName)
+            )
         case .path(let raw):
             let candidate = URL(fileURLWithPath: (raw as NSString).expandingTildeInPath)
             url = FileManager.default.fileExists(atPath: candidate.path) ? candidate : nil
@@ -659,29 +739,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id)
         }
 
-        guard let url else { return BindingDisplay(name: shortName(target), available: false) }
-        return BindingDisplay(name: url.deletingPathExtension().lastPathComponent, available: true)
-    }
-
-    /// A 16pt icon for a menu row. `AppIconCache` hands back one shared instance per
-    /// application — the same one the clipboard panel draws at 27pt — so resize a copy
-    /// and never the original.
-    private func bindingIcon(for target: String, available: Bool) -> NSImage? {
-        guard available else { return symbolIcon("questionmark.app.dashed") }
-        switch LaunchTarget(rawValue: target) {
-        case .action(let action):
-            return symbolIcon(action.symbolName)
-        case .path(let raw):
-            let path = (raw as NSString).expandingTildeInPath
-            return menuSized(AppIconCache.shared.fileIcon(path: path))
-        case .bundleID(let id):
-            // The cache's miss set is exactly the "not found" case, so a nil here means
-            // the same thing `available` does — fall back rather than draw nothing.
-            guard let icon = AppIconCache.shared.appIcon(bundleID: id) else {
-                return symbolIcon("questionmark.app.dashed")
-            }
-            return menuSized(icon)
+        guard let url else {
+            return BindingDisplay(
+                name: shortName(target),
+                available: false,
+                menuIcon: symbolIcon("questionmark.app.dashed")
+            )
         }
+        let icon = menuSized(AppIconCache.shared.fileIcon(path: url.path))
+        return BindingDisplay(
+            name: url.deletingPathExtension().lastPathComponent,
+            available: true,
+            menuIcon: icon
+        )
     }
 
     private func symbolIcon(_ name: String) -> NSImage? {
@@ -713,7 +783,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         )
         if display.available { menuItem.target = self }
         menuItem.representedObject = target
-        menuItem.image = bindingIcon(for: target, available: display.available)
+        menuItem.image = display.menuIcon
         menuItem.attributedTitle = title
         menuItem.toolTip = target
         return menuItem
@@ -723,9 +793,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// colours: without them AppKit still applies its own highlight and disabled
     /// appearance, which an explicit foreground colour would freeze in place.
     private func bindingTitle(key: String, name: String, available: Bool) -> NSAttributedString {
-        let paragraph = NSMutableParagraphStyle()
-        // One tab stop, so the names line up however wide the key label is.
-        paragraph.tabStops = [NSTextTab(textAlignment: .left, location: 96, options: [:])]
+        let paragraph = Self.bindingParagraphStyle
         let title = NSMutableAttributedString(
             string: "⇪ + \(Keys.display(forName: key))\t",
             attributes: [.font: NSFont.menuFont(ofSize: 0), .paragraphStyle: paragraph]
@@ -784,15 +852,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func queueMenu() -> NSMenu {
         let menu = NSMenu()
-        // One pass over the history, not a linear scan of it per queued entry: a full
-        // queue against a full history is otherwise thousands of comparisons every time
-        // the menu opens.
-        let byID = Dictionary(
-            ClipboardManager.shared.store.records.map { ($0.id, $0) },
-            uniquingKeysWith: { first, _ in first }
-        )
+        let ids = ClipboardManager.shared.queue.ids
+        let records = ClipboardManager.shared.store.records
+        let byID: [UUID: ClipRecord]
+        if ids.count <= 8 {
+            // Typical queues are tiny and reference recent records; an early-exit scan
+            // avoids allocating a 1,000-entry dictionary on every menu open.
+            var remaining = Set(ids)
+            var found: [UUID: ClipRecord] = [:]
+            found.reserveCapacity(remaining.count)
+            for record in records where remaining.remove(record.id) != nil {
+                found[record.id] = record
+                if remaining.isEmpty { break }
+            }
+            byID = found
+        } else {
+            byID = Dictionary(
+                records.map { ($0.id, $0) },
+                uniquingKeysWith: { first, _ in first }
+            )
+        }
         // In dispensing order, which is the queue's own order.
-        for id in ClipboardManager.shared.queue.ids {
+        for id in ids {
             guard let record = byID[id] else { continue }
             menu.addItem(disabledItem(clipLabel(record)))
         }
@@ -835,9 +916,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if target.hasSuffix(".app") {
             return (target as NSString).lastPathComponent.replacingOccurrences(of: ".app", with: "")
         }
-        if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: target) {
-            return url.deletingPathExtension().lastPathComponent
-        }
         return target
     }
 
@@ -856,8 +934,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // MARK: - Actions
 
     @objc private func openSettings() {
-        if settingsWindow == nil {
-            settingsWindow = SettingsWindowController(delegate: self)
+        if settingsWindow == nil || settingsWindow?.isClosing == true {
+            settingsWindow = SettingsWindowController(delegate: self) { [weak self] closed in
+                guard let self, self.settingsWindow === closed else { return }
+                self.settingsWindow = nil
+            }
         }
         settingsWindow?.show()
     }

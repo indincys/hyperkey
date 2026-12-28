@@ -1,4 +1,5 @@
 import CoreGraphics
+import Darwin
 import Foundation
 import os
 
@@ -481,6 +482,14 @@ struct Config: Equatable {
         return name
     }
 
+    static func bindingNamesEqual(
+        _ lhs: [(key: String, target: String)],
+        _ rhs: [(key: String, target: String)]
+    ) -> Bool {
+        lhs.count == rhs.count
+            && zip(lhs, rhs).allSatisfy { $0.key == $1.key && $0.target == $1.target }
+    }
+
     static func == (lhs: Config, rhs: Config) -> Bool {
         lhs.enabled == rhs.enabled
             && lhs.debug == rhs.debug
@@ -493,7 +502,7 @@ struct Config: Equatable {
             && lhs.clipboardBindingsSeeded == rhs.clipboardBindingsSeeded
             && lhs.profiles == rhs.profiles
             && lhs.activeProfileID == rhs.activeProfileID
-            && lhs.bindingNames.map { [$0.key, $0.target] } == rhs.bindingNames.map { [$0.key, $0.target] }
+            && Self.bindingNamesEqual(lhs.bindingNames, rhs.bindingNames)
     }
 
     /// Preferred key for each built-in action on a fresh install. Chosen from keys the
@@ -598,23 +607,69 @@ enum ConfigStore {
     static var profileRecoveryURL: URL { directory.appendingPathComponent("profiles-recovery.json") }
     static var importRecoveryURL: URL { directory.appendingPathComponent("profiles-import-restore.json") }
 
+    private struct FileStamp: Equatable {
+        let dev: dev_t
+        let ino: ino_t
+        let size: off_t
+        let mtimeSec: Int
+        let mtimeNsec: Int
+        let ctimeSec: Int
+        let ctimeNsec: Int
+    }
+
+    private struct CachedRecoverySidecar {
+        let directoryPath: String
+        let profiles: [ShortcutProfile]
+        let activeProfileID: UUID
+        let legacyBindings: [String: String]
+        let token: UUID
+        let sidecarStamp: FileStamp
+    }
+
+    private struct CachedDowngradeRecovery {
+        let configPath: String
+        let sidecarPath: String
+        let configStamp: FileStamp
+        let sidecarStamp: FileStamp
+        let available: Bool
+    }
+
+    private struct DowngradeProbeFile: Decodable {
+        var profiles: [ProfilePresence]?
+        var bindings: [String: String]?
+        var profileRecoveryToken: UUID?
+
+        struct ProfilePresence: Decodable {}
+    }
+
+    private static let cachedSidecar = Locked<CachedRecoverySidecar?>(nil)
+    private static let downgradeRecoveryCache = Locked<CachedDowngradeRecovery?>(nil)
+
     /// Returns nil when the file exists but cannot be parsed, so the caller can keep
     /// the bindings it already has instead of silently dropping every shortcut.
     static func load() -> Config? {
         guard FileManager.default.fileExists(atPath: url.path) else {
             log.info("no config at \(url.path, privacy: .public), writing default")
             writeDefaultIfMissing()
-            return decode(defaultJSON.data(using: .utf8)!)
+            guard let defaultData = defaultJSON.data(using: .utf8),
+                  let decoded = decodeWithRecoveryStatus(
+                    defaultData, modifiedAt: modificationDate(of: url)
+                  ) else { return nil }
+            recordDowngradeRecoveryState(decoded.hasDowngradeRecovery)
+            return decoded.config
         }
         guard let data = try? boundedData(at: url),
-              let cfg = decode(data, modifiedAt: modificationDate(of: url)) else {
+              let decoded = decodeWithRecoveryStatus(data, modifiedAt: modificationDate(of: url)) else {
             log.error("config at \(url.path, privacy: .public) is not valid JSON — keeping previous bindings")
             return nil
         }
-        return cfg
+        recordDowngradeRecoveryState(decoded.hasDowngradeRecovery)
+        return decoded.config
     }
 
-    private static func decode(_ data: Data, modifiedAt: Date? = nil) -> Config? {
+    private static func decodeWithRecoveryStatus(
+        _ data: Data, modifiedAt: Date? = nil
+    ) -> (config: Config, hasDowngradeRecovery: Bool)? {
         guard data.count <= ShortcutProfileBudget.maxFileBytes else { return nil }
         guard let file = try? JSONDecoder().decode(ConfigFile.self, from: data) else { return nil }
         var cfg = Config()
@@ -731,6 +786,7 @@ enum ConfigStore {
             legacyBindings.append(ShortcutBinding(key: rawKey, target: rawTarget))
         }
 
+        let hasDowngradeRecovery: Bool
         if let storedProfiles = file.profiles, !storedProfiles.isEmpty {
             let requested = file.activeProfileID ?? storedProfiles[0].id
             let archive = ShortcutProfileArchive(activeProfileID: requested, profiles: storedProfiles)
@@ -740,38 +796,54 @@ enum ConfigStore {
             }
             cfg.profiles = storedProfiles
             cfg.activeProfileID = requested
-        } else if let snapshot = loadRecoverySnapshot(at: profileRecoveryURL),
-                  shouldAutomaticallyRecover(
-                    snapshot: snapshot,
-                    file: file,
-                    legacyBindings: Dictionary(
-                        legacyBindings.map { ($0.key, $0.target) },
-                        uniquingKeysWith: { first, _ in first }
-                    ),
-                    modifiedAt: modifiedAt
-                  ) {
-            cfg.profiles = snapshot.archive.profiles
-            cfg.activeProfileID = snapshot.archive.activeProfileID
-            log.info("restored \(cfg.profiles.count) profiles after legacy config save")
+            hasDowngradeRecovery = false
         } else {
-            // A pre-profile config becomes a single Default profile. Its UUID is stable
-            // across machines, while the binding IDs become durable on the first save.
-            let defaultProfile = ShortcutProfile(
-                id: Config.defaultProfileID, name: "Default", bindings: legacyBindings
+            let snapshot = loadRecoverySnapshot(at: profileRecoveryURL)
+            let legacyBindingMap = Dictionary(
+                legacyBindings.map { ($0.key, $0.target) },
+                uniquingKeysWith: { first, _ in first }
             )
-            let migratedArchive = ShortcutProfileArchive(
-                activeProfileID: Config.defaultProfileID,
-                profiles: [defaultProfile]
-            )
-            guard (try? migratedArchive.validate()) != nil else {
-                log.error("legacy binding migration failed validation — keeping previous config")
-                return nil
+            if let snapshot,
+               shouldAutomaticallyRecover(
+                snapshot: snapshot,
+                recoveryToken: file.profileRecoveryToken,
+                legacyBindings: legacyBindingMap,
+                modifiedAt: modifiedAt
+               ) {
+                cfg.profiles = snapshot.archive.profiles
+                cfg.activeProfileID = snapshot.archive.activeProfileID
+                hasDowngradeRecovery = false
+                log.info("restored \(cfg.profiles.count) profiles after legacy config save")
+            } else {
+                // A pre-profile config becomes a single Default profile. Its UUID is stable
+                // across machines, while the binding IDs become durable on the first save.
+                let defaultProfile = ShortcutProfile(
+                    id: Config.defaultProfileID, name: "Default", bindings: legacyBindings
+                )
+                let migratedArchive = ShortcutProfileArchive(
+                    activeProfileID: Config.defaultProfileID,
+                    profiles: [defaultProfile]
+                )
+                guard (try? migratedArchive.validate()) != nil else {
+                    log.error("legacy binding migration failed validation — keeping previous config")
+                    return nil
+                }
+                cfg.profiles = [defaultProfile]
+                cfg.activeProfileID = Config.defaultProfileID
+                if let snapshot {
+                    hasDowngradeRecovery = !shouldAutomaticallyRecover(
+                        snapshot: snapshot,
+                        recoveryToken: file.profileRecoveryToken,
+                        legacyBindings: file.bindings ?? [:],
+                        modifiedAt: modifiedAt
+                    )
+                } else {
+                    hasDowngradeRecovery = false
+                }
             }
-            cfg.profiles = [defaultProfile]
-            cfg.activeProfileID = Config.defaultProfileID
         }
         cfg.rebuildRuntimeBindings()
-        return cfg
+        return (config: cfg, hasDowngradeRecovery: hasDowngradeRecovery)
     }
 
     /// Writes atomically so a crash mid-write cannot leave a truncated file that the
@@ -782,23 +854,50 @@ enum ConfigStore {
             log.error("config save refused: active profile is missing")
             return false
         }
-        let profileArchive = ShortcutProfileArchive(
-            activeProfileID: activeProfileID, profiles: config.profiles
-        )
-        guard (try? profileArchive.validate()) != nil else {
-            log.error("config save refused: profile model failed validation")
-            return false
-        }
         var bindings: [String: String] = [:]
+        bindings.reserveCapacity(config.bindingNames.count)
         for pair in config.bindingNames where bindings[pair.key] == nil {
             bindings[pair.key] = pair.target
         }
-        let recoveryToken = UUID()
-        guard let recoverySnapshot = try? ProfileRecoverySnapshot(
-            token: recoveryToken, config: config
-        ) else {
-            log.error("config save refused: recovery snapshot failed validation")
-            return false
+
+        let dirPath = directory.path
+        let sidecarURL = profileRecoveryURL
+        let currentSidecarStamp = fileStamp(at: sidecarURL)
+        let cached = cachedSidecar.current
+        let canReuseSidecar: Bool
+        if let currentSidecarStamp, let cached {
+            canReuseSidecar = cached.directoryPath == dirPath
+                && cached.activeProfileID == activeProfileID
+                && cached.profiles == config.profiles
+                && cached.legacyBindings == bindings
+                && cached.sidecarStamp == currentSidecarStamp
+        } else {
+            canReuseSidecar = false
+        }
+
+        let recoveryToken: UUID
+        let snapshotToWrite: ProfileRecoverySnapshot?
+        if canReuseSidecar, let cached {
+            let profileArchive = ShortcutProfileArchive(
+                activeProfileID: activeProfileID, profiles: config.profiles
+            )
+            guard (try? profileArchive.validate()) != nil else {
+                log.error("config save refused: profile model failed validation")
+                return false
+            }
+            recoveryToken = cached.token
+            snapshotToWrite = nil
+        } else {
+            recoveryToken = UUID()
+            // `ProfileRecoverySnapshot.init` validates the profile archive and legacy
+            // bindings once, avoiding duplicate validation passes.
+            guard let recoverySnapshot = try? ProfileRecoverySnapshot(
+                token: recoveryToken, config: config
+            ) else {
+                log.error("config save refused: recovery snapshot failed validation")
+                return false
+            }
+            snapshotToWrite = recoverySnapshot
         }
 
         var clipboard: [String: Any] = [
@@ -848,11 +947,24 @@ enum ConfigStore {
             guard data.count <= ShortcutProfileBudget.maxFileBytes else {
                 throw ShortcutProfileError.fileTooLarge
             }
-            // Write the sidecar first. If config.json then fails, its intact profile
-            // section still wins on load; if an old release later overwrites it, the
-            // sidecar is already durable and can restore every non-active Profile.
-            try writeRecoverySnapshot(recoverySnapshot, to: profileRecoveryURL)
+            if let snapshotToWrite {
+                // Write the sidecar first. If config.json then fails, its intact profile
+                // section still wins on load; if an old release later overwrites it, the
+                // sidecar is already durable and can restore every non-active Profile.
+                try writeRecoverySnapshot(snapshotToWrite, to: sidecarURL, alreadyValidated: true)
+            }
             try data.write(to: url, options: .atomic)
+            if snapshotToWrite != nil, let newSidecarStamp = fileStamp(at: sidecarURL) {
+                cachedSidecar.set(CachedRecoverySidecar(
+                    directoryPath: dirPath,
+                    profiles: config.profiles,
+                    activeProfileID: activeProfileID,
+                    legacyBindings: bindings,
+                    token: recoveryToken,
+                    sidecarStamp: newSidecarStamp
+                ))
+            }
+            recordDowngradeRecoveryState(false)
             log.info("config saved: \(bindings.count) bindings")
             return true
         } catch {
@@ -906,7 +1018,7 @@ enum ConfigStore {
         do {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             let snapshot = try ProfileRecoverySnapshot(config: config)
-            try writeRecoverySnapshot(snapshot, to: importRecoveryURL)
+            try writeRecoverySnapshot(snapshot, to: importRecoveryURL, alreadyValidated: true)
             return true
         } catch {
             log.error("import recovery save failed: \(error.localizedDescription, privacy: .public)")
@@ -937,25 +1049,81 @@ enum ConfigStore {
     }
 
     static var hasImportRecovery: Bool {
-        loadRecoverySnapshot(at: importRecoveryURL) != nil
+        guard FileManager.default.fileExists(atPath: importRecoveryURL.path) else { return false }
+        return loadRecoverySnapshot(at: importRecoveryURL) != nil
     }
 
     static var hasDowngradeRecovery: Bool {
-        guard let data = try? boundedData(at: url),
-              let file = try? JSONDecoder().decode(ConfigFile.self, from: data),
-              file.profiles?.isEmpty != false,
-              let snapshot = loadRecoverySnapshot(at: profileRecoveryURL) else { return false }
-        let legacyBindings = file.bindings ?? [:]
-        return !shouldAutomaticallyRecover(
-            snapshot: snapshot,
-            file: file,
-            legacyBindings: legacyBindings,
-            modifiedAt: modificationDate(of: url)
-        )
+        let configURL = url
+        let sidecarURL = profileRecoveryURL
+        guard let sidecarStamp = fileStamp(at: sidecarURL),
+              let configStamp = fileStamp(at: configURL) else { return false }
+
+        if let cached = downgradeRecoveryCache.current,
+           cached.configPath == configURL.path,
+           cached.sidecarPath == sidecarURL.path,
+           cached.configStamp == configStamp,
+           cached.sidecarStamp == sidecarStamp {
+            return cached.available
+        }
+
+        let available: Bool = {
+            guard let data = try? boundedData(at: configURL),
+                  let file = try? JSONDecoder().decode(DowngradeProbeFile.self, from: data),
+                  file.profiles?.isEmpty != false,
+                  let snapshot = loadRecoverySnapshot(at: sidecarURL) else { return false }
+            let legacyBindings = file.bindings ?? [:]
+            return !shouldAutomaticallyRecover(
+                snapshot: snapshot,
+                recoveryToken: file.profileRecoveryToken,
+                legacyBindings: legacyBindings,
+                modifiedAt: modificationDate(of: configURL)
+            )
+        }()
+
+        downgradeRecoveryCache.set(CachedDowngradeRecovery(
+            configPath: configURL.path,
+            sidecarPath: sidecarURL.path,
+            configStamp: configStamp,
+            sidecarStamp: sidecarStamp,
+            available: available
+        ))
+        return available
     }
 
     static func clearImportRecovery() {
         try? FileManager.default.removeItem(at: importRecoveryURL)
+    }
+
+    private static func fileStamp(at sourceURL: URL) -> FileStamp? {
+        var st = stat()
+        guard stat(sourceURL.path, &st) == 0 else { return nil }
+        return FileStamp(
+            dev: st.st_dev,
+            ino: st.st_ino,
+            size: st.st_size,
+            mtimeSec: st.st_mtimespec.tv_sec,
+            mtimeNsec: st.st_mtimespec.tv_nsec,
+            ctimeSec: st.st_ctimespec.tv_sec,
+            ctimeNsec: st.st_ctimespec.tv_nsec
+        )
+    }
+
+    private static func recordDowngradeRecoveryState(_ available: Bool) {
+        let configURL = url
+        let sidecarURL = profileRecoveryURL
+        guard let sidecarStamp = fileStamp(at: sidecarURL),
+              let configStamp = fileStamp(at: configURL) else {
+            downgradeRecoveryCache.set(nil)
+            return
+        }
+        downgradeRecoveryCache.set(CachedDowngradeRecovery(
+            configPath: configURL.path,
+            sidecarPath: sidecarURL.path,
+            configStamp: configStamp,
+            sidecarStamp: sidecarStamp,
+            available: available
+        ))
     }
 
     private static func boundedData(at sourceURL: URL) throws -> Data {
@@ -972,9 +1140,11 @@ enum ConfigStore {
     }
 
     private static func writeRecoverySnapshot(
-        _ snapshot: ProfileRecoverySnapshot, to destination: URL
+        _ snapshot: ProfileRecoverySnapshot,
+        to destination: URL,
+        alreadyValidated: Bool = false
     ) throws {
-        try snapshot.validate()
+        if !alreadyValidated { try snapshot.validate() }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         let data = try encoder.encode(snapshot)
@@ -993,11 +1163,11 @@ enum ConfigStore {
 
     private static func shouldAutomaticallyRecover(
         snapshot: ProfileRecoverySnapshot,
-        file: ConfigFile,
+        recoveryToken: UUID?,
         legacyBindings: [String: String],
         modifiedAt: Date?
     ) -> Bool {
-        if file.profileRecoveryToken == snapshot.token { return true }
+        if recoveryToken == snapshot.token { return true }
         guard legacyBindings == snapshot.legacyBindings,
               legacyBindings != shippedDefaultLegacyBindings,
               let modifiedAt,
@@ -1008,11 +1178,11 @@ enum ConfigStore {
         return true
     }
 
-    private static var shippedDefaultLegacyBindings: [String: String] {
+    private static let shippedDefaultLegacyBindings: [String: String] = {
         guard let data = defaultJSON.data(using: .utf8),
               let file = try? JSONDecoder().decode(ConfigFile.self, from: data) else { return [:] }
         return file.bindings ?? [:]
-    }
+    }()
 
     private static func modificationDate(of sourceURL: URL) -> Date? {
         let attributes = try? FileManager.default.attributesOfItem(atPath: sourceURL.path)
@@ -1092,6 +1262,8 @@ enum ConfigStore {
 /// which invalidates the original file descriptor).
 final class ConfigWatcher {
     private var source: DispatchSourceFileSystemObject?
+    private var retryTimer: DispatchSourceTimer?
+    private var retryDelaySeconds: TimeInterval = 2
     private var fd: CInt = -1
     private let onChange: () -> Void
 
@@ -1104,10 +1276,11 @@ final class ConfigWatcher {
         disarm()
         fd = open(ConfigStore.url.path, O_EVTONLY)
         guard fd >= 0 else {
-            // File may not exist yet; retry shortly.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.arm() }
+            // File may not exist yet; retry with bounded exponential backoff and leeway.
+            scheduleRetry()
             return
         }
+        retryDelaySeconds = 2
         let src = DispatchSource.makeFileSystemObjectSource(
             fileDescriptor: fd,
             eventMask: [.write, .delete, .rename, .extend],
@@ -1118,7 +1291,9 @@ final class ConfigWatcher {
             let flags = src.data
             self.onChange()
             if flags.contains(.delete) || flags.contains(.rename) {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { self.arm() }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+                    self?.arm()
+                }
             }
         }
         src.setCancelHandler { [fd] in if fd >= 0 { close(fd) } }
@@ -1126,7 +1301,28 @@ final class ConfigWatcher {
         source = src
     }
 
+    private func scheduleRetry() {
+        retryTimer?.cancel()
+        let delay = retryDelaySeconds
+        retryDelaySeconds = min(30, retryDelaySeconds * 2)
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(
+            deadline: .now() + delay,
+            leeway: .milliseconds(max(500, Int(delay * 250)))
+        )
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            self.retryTimer?.cancel()
+            self.retryTimer = nil
+            self.arm()
+        }
+        retryTimer = timer
+        timer.resume()
+    }
+
     private func disarm() {
+        retryTimer?.cancel()
+        retryTimer = nil
         source?.cancel()
         source = nil
         fd = -1

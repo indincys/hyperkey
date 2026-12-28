@@ -1,4 +1,5 @@
 import Cocoa
+import CoreFoundation
 
 struct InstalledApp: Identifiable, Hashable {
     var id: String { target }
@@ -8,9 +9,7 @@ struct InstalledApp: Identifiable, Hashable {
     let url: URL
 
     var icon: NSImage {
-        let image = NSWorkspace.shared.icon(forFile: url.path)
-        image.size = NSSize(width: 32, height: 32)
-        return image
+        AppIconCache.shared.fileIcon(path: url.path)
     }
 }
 
@@ -28,6 +27,17 @@ enum AppCatalog {
         NSHomeDirectory() + "/Applications",
     ]
 
+    /// Reads a bundle's `CFBundleIdentifier` without registering a permanent `CFBundle`
+    /// entry in CoreFoundation's global process cache.
+    static func bundleIdentifier(at url: URL) -> String? {
+        let infoDict: CFDictionary? = CFBundleCopyInfoDictionaryForURL(url as CFURL)
+        guard let info = infoDict as? [String: Any],
+              let id = info[kCFBundleIdentifierKey as String] as? String,
+              !id.isEmpty
+        else { return nil }
+        return id
+    }
+
     static func scan(completion: @escaping ([InstalledApp]) -> Void) {
         DispatchQueue.global(qos: .userInitiated).async {
             let apps = scanSync()
@@ -44,13 +54,13 @@ enum AppCatalog {
             let directory = URL(fileURLWithPath: path)
             guard let entries = try? fileManager.contentsOfDirectory(
                 at: directory,
-                includingPropertiesForKeys: [.isApplicationKey],
+                includingPropertiesForKeys: nil,
                 options: [.skipsHiddenFiles]
             ) else { continue }
 
             for url in entries where url.pathExtension == "app" {
                 let name = url.deletingPathExtension().lastPathComponent
-                let target = Bundle(url: url)?.bundleIdentifier ?? url.path
+                let target = bundleIdentifier(at: url) ?? url.path
                 guard seen.insert(target).inserted else { continue }
                 apps.append(InstalledApp(name: name, target: target, url: url))
             }

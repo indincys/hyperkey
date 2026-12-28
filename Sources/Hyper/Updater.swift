@@ -39,11 +39,13 @@ final class Updater {
         // Always ask the origin: a cached 304 would silently hide a new release.
         request.cachePolicy = .reloadIgnoringLocalCacheData
 
-        URLSession.shared.dataTask(with: request) { [weak self] data, response, error in
+        let session = URLSession(configuration: .ephemeral)
+        session.dataTask(with: request) { [weak self] data, response, error in
             guard let self else { return }
             let result = self.parse(data: data, response: response, error: error)
             DispatchQueue.main.async { completion(result) }
         }.resume()
+        session.finishTasksAndInvalidate()
     }
 
     private func parse(data: Data?, response: URLResponse?, error: Error?) -> CheckResult {
@@ -93,8 +95,8 @@ final class Updater {
     ///
     /// `progress` reports a 0…1 fraction, or nil when the server sends no content
     /// length — in that case `bytesWritten` is all anyone can show. Both callbacks
-    /// arrive on the main thread. Throttling is the caller's business: the download
-    /// reports far more often than any UI wants to redraw.
+    /// arrive on the main thread, with progress throttled off the main thread (~1% or
+    /// 0.5s) so high-speed downloads do not flood the main queue.
     func downloadAndInstall(
         _ release: Release,
         progress: @escaping (_ fraction: Double?, _ bytesWritten: Int64) -> Void = { _, _ in },
@@ -104,17 +106,16 @@ final class Updater {
         isBusy = true
 
         // A delegate is the only way to see byte-by-byte progress; the convenience
-        // completion form reports nothing until it is over. The session is one-shot and
-        // is invalidated on every exit path, since it retains its delegate.
-        var session: URLSession!
+        // completion form reports nothing until it is over. The ephemeral session avoids
+        // persistent cache/cookie/connection pools and is invalidated on every exit path.
         let delegate = DownloadDelegate(
             onProgress: { fraction, bytes in
                 DispatchQueue.main.async { progress(fraction, bytes) }
             },
-            onFinish: { [weak self] location, response, error in
+            onFinish: { [weak self] session, location, response, error in
+                session.finishTasksAndInvalidate()
                 guard let self else { return }
                 let finish: (String?) -> Void = { message in
-                    session.finishTasksAndInvalidate()
                     DispatchQueue.main.async {
                         self.isBusy = false
                         completion(message)
@@ -133,7 +134,6 @@ final class Updater {
                     let staged = try self.stage(downloadedZip: location)
                     try self.verifyMatchesRunningApp(staged)
                     try self.scheduleSwap(stagedApp: staged)
-                    session.finishTasksAndInvalidate()
                     DispatchQueue.main.async { NSApp.terminate(nil) }
                 } catch {
                     self.log.error("update install failed: \(error.localizedDescription, privacy: .public)")
@@ -141,7 +141,7 @@ final class Updater {
                 }
             }
         )
-        session = URLSession(configuration: .default, delegate: delegate, delegateQueue: nil)
+        let session = URLSession(configuration: .ephemeral, delegate: delegate, delegateQueue: nil)
         session.downloadTask(with: release.zipURL).resume()
     }
 
@@ -151,23 +151,27 @@ final class Updater {
         /// Called on the session's queue. For a successful download the temporary file
         /// at `location` is deleted the moment this returns, so it must be consumed
         /// synchronously rather than handed to another queue.
-        private let onFinish: (URL?, URLResponse?, Error?) -> Void
+        private let onFinish: (URLSession, URL?, URLResponse?, Error?) -> Void
         private var finished = false
+        private var lastProgressFraction: Double = -1
+        private var lastProgressReportedAt: CFAbsoluteTime = 0
 
         init(
             onProgress: @escaping (Double?, Int64) -> Void,
-            onFinish: @escaping (URL?, URLResponse?, Error?) -> Void
+            onFinish: @escaping (URLSession, URL?, URLResponse?, Error?) -> Void
         ) {
             self.onProgress = onProgress
             self.onFinish = onFinish
         }
 
-        private func finish(_ location: URL?, _ response: URLResponse?, _ error: Error?) {
+        private func finish(
+            _ session: URLSession, _ location: URL?, _ response: URLResponse?, _ error: Error?
+        ) {
             // A failed download can report through both delegate callbacks; only the
             // first one counts, or the caller would be completed twice.
             guard !finished else { return }
             finished = true
-            onFinish(location, response, error)
+            onFinish(session, location, response, error)
         }
 
         func urlSession(
@@ -177,9 +181,20 @@ final class Updater {
             totalBytesWritten: Int64,
             totalBytesExpectedToWrite: Int64
         ) {
+            let now = CFAbsoluteTimeGetCurrent()
             let fraction = totalBytesExpectedToWrite > 0
                 ? min(1, Double(totalBytesWritten) / Double(totalBytesExpectedToWrite))
                 : nil
+            if let fraction {
+                let reachedEnd = fraction >= 1.0 && lastProgressFraction < 1.0
+                guard reachedEnd
+                        || fraction - lastProgressFraction >= 0.01
+                        || now - lastProgressReportedAt >= 0.5 else { return }
+                lastProgressFraction = fraction
+            } else {
+                guard now - lastProgressReportedAt >= 0.5 else { return }
+            }
+            lastProgressReportedAt = now
             onProgress(fraction, totalBytesWritten)
         }
 
@@ -188,12 +203,15 @@ final class Updater {
             downloadTask: URLSessionDownloadTask,
             didFinishDownloadingTo location: URL
         ) {
-            finish(location, downloadTask.response, nil)
+            finish(session, location, downloadTask.response, nil)
         }
 
         func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-            guard let error else { return }
-            finish(nil, task.response, error)
+            if let error {
+                finish(session, nil, task.response, error)
+            } else if !finished {
+                finish(session, nil, task.response, nil)
+            }
         }
     }
 

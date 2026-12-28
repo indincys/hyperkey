@@ -7,11 +7,23 @@ import SwiftUI
 /// receive raw key events, and it must see keys the responder chain would otherwise
 /// eat — Tab moves focus, Space clicks buttons, letters may match menu shortcuts.
 final class KeyRecorderView: NSView {
-    var keyName: String = "a" { didSet { needsDisplay = true } }
-    var isDuplicate = false { didSet { needsDisplay = true } }
+    var keyName: String = "a" {
+        didSet {
+            if oldValue != keyName { needsDisplay = true }
+        }
+    }
+    var isDuplicate = false {
+        didSet {
+            if oldValue != isDuplicate { needsDisplay = true }
+        }
+    }
     var onCapture: ((String) -> Void)?
 
-    private(set) var isRecording = false { didSet { needsDisplay = true } }
+    private(set) var isRecording = false {
+        didSet {
+            if oldValue != isRecording { needsDisplay = true }
+        }
+    }
 
     override var acceptsFirstResponder: Bool { true }
 

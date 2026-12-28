@@ -142,7 +142,10 @@ final class AppLauncher {
     /// turned out to do nothing, and an invalidated check simply does not fire: the hide
     /// it was watching stands, and the user's next press is the recovery. Nothing is left
     /// stuck.
-    private var switchGeneration = 0
+    private var switchGeneration = 0 {
+        didSet { switchGenerationMirror.set(switchGeneration) }
+    }
+    private let switchGenerationMirror = Locked<Int>(0)
 
     /// Bundle IDs whose cold launch we have asked for but not yet heard back about,
     /// and when we asked. Main thread only.
@@ -477,24 +480,73 @@ final class AppLauncher {
         generation: Int,
         startedAt: Date
     ) {
+        dispatchPrecondition(condition: .onQueue(.main))
+        let pid = running.processIdentifier
+
         switch rung {
         case .processRequests:
             // Both, not the first one that says yes. Each covers the applications the
             // other one misses — accessory applications ignore the workspace request,
             // Dia ignores the accessibility one — and neither reports honestly which
             // kind it is talking to. The workspace request goes first because it does
-            // not wait on the target; the accessibility write is a synchronous round
-            // trip into it.
+            // not wait on the target; the accessibility write runs off the main thread
+            // so a hung target app can never stall Hyper's main run loop.
             let workspace = running.hide()
-            let accessibility = setHiddenThroughAccessibility(
-                pid: running.processIdentifier, bundleID: bundleID
-            )
-            log.notice("hide requested for \(bundleID, privacy: .public) workspace=\(workspace) accessibility=\(accessibility)")
+            queue.async { [weak self, running, fallback] in
+                guard let self, self.switchGenerationMirror.current == generation else { return }
+                if running.isTerminated || running.isHidden {
+                    let elapsed = Int(Date().timeIntervalSince(startedAt) * 1000)
+                    self.log.notice("\(bundleID, privacy: .public) hidden, confirmed after \(elapsed)ms on rung \(rung.rawValue) workspace=\(workspace)")
+                    return
+                }
+                let accessibility = self.setHiddenThroughAccessibility(
+                    pid: pid, bundleID: bundleID
+                )
+                self.log.notice("hide requested for \(bundleID, privacy: .public) workspace=\(workspace) accessibility=\(accessibility)")
+                DispatchQueue.main.async {
+                    guard generation == self.switchGeneration else { return }
+                    self.scheduleHideVerification(
+                        rung, of: running, bundleID: bundleID, fallback: fallback,
+                        generation: generation, startedAt: startedAt
+                    )
+                }
+            }
         case .menuCommand:
-            let pressed = pressStandardHideMenuItem(
-                pid: running.processIdentifier, bundleID: bundleID
-            )
-            log.notice("\(bundleID, privacy: .public) still visible; hide menu command pressed=\(pressed)")
+            queue.async { [weak self, running, fallback] in
+                guard let self, self.switchGenerationMirror.current == generation else { return }
+                if running.isTerminated || running.isHidden {
+                    let elapsed = Int(Date().timeIntervalSince(startedAt) * 1000)
+                    self.log.notice("\(bundleID, privacy: .public) hidden, confirmed after \(elapsed)ms on rung \(rung.rawValue)")
+                    return
+                }
+                let pressed = self.pressStandardHideMenuItem(
+                    pid: pid, bundleID: bundleID
+                )
+                self.log.notice("\(bundleID, privacy: .public) still visible; hide menu command pressed=\(pressed)")
+                DispatchQueue.main.async {
+                    guard generation == self.switchGeneration else { return }
+                    self.scheduleHideVerification(
+                        rung, of: running, bundleID: bundleID, fallback: fallback,
+                        generation: generation, startedAt: startedAt
+                    )
+                }
+            }
+        }
+    }
+
+    private func scheduleHideVerification(
+        _ rung: HideRung,
+        of running: NSRunningApplication,
+        bundleID: String,
+        fallback: NSRunningApplication?,
+        generation: Int,
+        startedAt: Date
+    ) {
+        dispatchPrecondition(condition: .onQueue(.main))
+        if running.isTerminated || running.isHidden {
+            let elapsed = Int(Date().timeIntervalSince(startedAt) * 1000)
+            log.notice("\(bundleID, privacy: .public) hidden, confirmed after \(elapsed)ms on rung \(rung.rawValue)")
+            return
         }
 
         DispatchQueue.main.asyncAfter(deadline: .now() + rung.settleTime) {
@@ -578,8 +630,13 @@ final class AppLauncher {
         }
 
         guard let hideItem = menuItems.first(where: {
-            Self.isStandardHideShortcut(
-                character: stringValue($0, kAXMenuItemCmdCharAttribute),
+            // Check the shortcut key first so non-H menu items skip the second cross-process
+            // modifiers IPC altogether.
+            guard let character = stringValue($0, kAXMenuItemCmdCharAttribute),
+                  character.caseInsensitiveCompare("h") == .orderedSame
+            else { return false }
+            return Self.isStandardHideShortcut(
+                character: character,
                 modifiers: intValue($0, kAXMenuItemCmdModifiersAttribute)
             )
         }) else {
@@ -849,9 +906,9 @@ final class AppLauncher {
             return NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
                 .first { !$0.isTerminated }
         }
+        let targetURL = resolved.url.standardizedFileURL
         return NSWorkspace.shared.runningApplications.first {
-            !$0.isTerminated
-                && $0.bundleURL?.standardizedFileURL == resolved.url.standardizedFileURL
+            !$0.isTerminated && $0.bundleURL?.standardizedFileURL == targetURL
         }
     }
 
@@ -877,6 +934,19 @@ final class AppLauncher {
 
     // MARK: - Window cycling
 
+    private static let cycleWindowAttributes: CFArray = [
+        kAXMinimizedAttribute as CFString,
+        kAXSubroleAttribute as CFString,
+        kAXMainAttribute as CFString,
+        kAXFocusedAttribute as CFString,
+    ] as CFArray
+
+    private struct CycleWindowCandidate {
+        let element: AXUIElement
+        let isMain: Bool
+        let isFocused: Bool
+    }
+
     /// Raises the application's next window, rcmd-style.
     ///
     /// Returns false only when the accessibility API would not tell us enough to act, so
@@ -901,25 +971,47 @@ final class AppLauncher {
             return false
         }
 
-        let candidates = windows.filter { window in
-            if boolValue(window, kAXMinimizedAttribute) == true { return false }
-            // Panels, sheets and popovers are not places to cycle to. But plenty of
-            // ordinary windows answer nothing at all when asked for a subrole, so only a
-            // window that positively claims to be something else is dropped.
-            if let subrole = stringValue(window, kAXSubroleAttribute),
-               subrole != kAXStandardWindowSubrole {
-                return false
+        var candidates: [CycleWindowCandidate] = []
+        candidates.reserveCapacity(windows.count)
+        for window in windows {
+            var rawValues: CFArray?
+            let status = AXUIElementCopyMultipleAttributeValues(
+                window, Self.cycleWindowAttributes, [], &rawValues
+            )
+            if status == .success, let values = rawValues as? [Any], values.count == 4 {
+                if (values[0] as? Bool) == true { continue }
+                // Panels, sheets and popovers are not places to cycle to. But plenty of
+                // ordinary windows answer nothing at all when asked for a subrole, so only a
+                // window that positively claims to be something else is dropped.
+                if let subrole = values[1] as? String, subrole != kAXStandardWindowSubrole {
+                    continue
+                }
+                candidates.append(CycleWindowCandidate(
+                    element: window,
+                    isMain: (values[2] as? Bool) == true,
+                    isFocused: (values[3] as? Bool) == true
+                ))
+            } else {
+                if boolValue(window, kAXMinimizedAttribute) == true { continue }
+                if let subrole = stringValue(window, kAXSubroleAttribute),
+                   subrole != kAXStandardWindowSubrole {
+                    continue
+                }
+                candidates.append(CycleWindowCandidate(
+                    element: window,
+                    isMain: boolValue(window, kAXMainAttribute) == true,
+                    isFocused: boolValue(window, kAXFocusedAttribute) == true
+                ))
             }
-            return true
         }
         guard candidates.count > 1 else { return true }
 
         // `main` is the one the application considers its document window; `focused`
         // covers applications that keep the two apart. Neither being set is odd but
         // survivable — start from the end so the first window is what comes next.
-        let current = candidates.firstIndex { boolValue($0, kAXMainAttribute) == true }
-            ?? candidates.firstIndex { boolValue($0, kAXFocusedAttribute) == true }
-        let next = candidates[((current ?? candidates.count - 1) + 1) % candidates.count]
+        let current = candidates.firstIndex { $0.isMain }
+            ?? candidates.firstIndex { $0.isFocused }
+        let next = candidates[((current ?? candidates.count - 1) + 1) % candidates.count].element
 
         guard AXUIElementPerformAction(next, kAXRaiseAction as CFString) == .success else {
             log.error("raise refused by \(bundleID, privacy: .public)")
@@ -929,11 +1021,15 @@ final class AppLauncher {
         // application's own idea of "the current window", and with it the menu bar.
         AXUIElementSetAttributeValue(next, kAXMainAttribute as CFString, kCFBooleanTrue)
 
-        let title = stringValue(next, kAXTitleAttribute) ?? "(untitled)"
-        log.info("""
-            cycled \(bundleID, privacy: .public) to \(title, privacy: .private) \
-            (\(candidates.count, privacy: .public) windows)
-            """)
+        if HyperTap.shared.config.debug {
+            let title = stringValue(next, kAXTitleAttribute) ?? "(untitled)"
+            log.info("""
+                cycled \(bundleID, privacy: .public) to \(title, privacy: .private) \
+                (\(candidates.count, privacy: .public) windows)
+                """)
+        } else {
+            log.info("cycled \(bundleID, privacy: .public) (\(candidates.count, privacy: .public) windows)")
+        }
         return true
     }
 
@@ -993,7 +1089,7 @@ final class AppLauncher {
         }
 
         guard let url else { return nil }
-        let resolved = Resolved(url: url, bundleID: Bundle(url: url)?.bundleIdentifier)
+        let resolved = Resolved(url: url, bundleID: AppCatalog.bundleIdentifier(at: url))
         cache[key] = resolved
         return resolved
     }

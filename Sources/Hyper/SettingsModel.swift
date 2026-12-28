@@ -146,21 +146,14 @@ final class SettingsModel: ObservableObject {
 
     var clipboardCount: Int { stats.total }
     var pinnedCount: Int { stats.pinned }
-    var diskUsage: String { Self.formatBytes(stats.diskBytes) }
-    var payloadUsage: String { Self.formatBytes(stats.payloadBytes) }
-    var thumbnailUsage: String { Self.formatBytes(stats.thumbnailBytes) }
-    var searchUsage: String { Self.formatBytes(stats.searchBytes) }
+    private(set) var diskUsage: String = SettingsModel.formatBytes(0)
+    private(set) var payloadUsage: String = SettingsModel.formatBytes(0)
+    private(set) var thumbnailUsage: String = SettingsModel.formatBytes(0)
+    private(set) var searchUsage: String = SettingsModel.formatBytes(0)
 
     /// The kinds actually present, biggest slice first, so the bar and its legend read
-    /// in the same order.
-    var kindBreakdown: [(kind: ClipKind, count: Int)] {
-        ClipKind.allCases
-            .compactMap { kind in
-                guard let count = stats.counts[kind], count > 0 else { return nil }
-                return (kind: kind, count: count)
-            }
-            .sorted { $0.count > $1.count }
-    }
+    /// in the same order. Precomputed when `stats` updates instead of per SwiftUI pass.
+    private(set) var kindBreakdown: [(kind: ClipKind, count: Int)] = []
 
     private static func formatBytes(_ bytes: Int64) -> String {
         ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
@@ -168,57 +161,96 @@ final class SettingsModel: ObservableObject {
 
     private weak var delegate: AppDelegate?
     private var loading = false
+    private var hasLoadedOnce = false
+    private var conflictsByBindingID: [UUID: [ShortcutConflict]] = [:]
 
     init(delegate: AppDelegate?) {
         self.delegate = delegate
         reload()
     }
 
+    deinit {
+        recordingTimer?.invalidate()
+    }
+
+    private func setIfChanged<T: Equatable>(
+        _ keyPath: ReferenceWritableKeyPath<SettingsModel, T>,
+        to newValue: T
+    ) {
+        if self[keyPath: keyPath] != newValue {
+            self[keyPath: keyPath] = newValue
+        }
+    }
+
     // MARK: - Load / save
 
     func reload() {
+        syncRecordingWindowCountdown()
         guard let config = delegate?.currentConfig else { return }
         loading = true
         defer { loading = false }
 
-        enabled = config.enabled
-        repeatPressRaw = config.repeatPressRaw
-        hyperSendsModifiers = config.hyperSendsModifiers
-        debug = config.debug
-        tapActionRaw = config.tapActionRaw
-        tapThresholdMs = config.tapThresholdMs
-        launchAtLogin = SMAppService.mainApp.status == .enabled
+        setIfChanged(\.enabled, to: config.enabled)
+        setIfChanged(\.repeatPressRaw, to: config.repeatPressRaw)
+        setIfChanged(\.hyperSendsModifiers, to: config.hyperSendsModifiers)
+        setIfChanged(\.debug, to: config.debug)
+        setIfChanged(\.tapActionRaw, to: config.tapActionRaw)
+        setIfChanged(\.tapThresholdMs, to: config.tapThresholdMs)
+        setIfChanged(\.launchAtLogin, to: SMAppService.mainApp.status == .enabled)
 
-        clipboardEnabled = config.clipboard.enabled
-        retentionDays = config.clipboard.retentionDays
-        maxItems = config.clipboard.maxItems
-        maxItemMB = config.clipboard.maxItemMB
-        recordImages = config.clipboard.recordImages
-        skipConcealed = config.clipboard.skipConcealed
-        skipTransient = config.clipboard.skipTransient
-        sensitiveHandling = config.clipboard.sensitiveHandling
-        sensitiveTTLMinutes = config.clipboard.sensitiveTTLMinutes
-        clipboardPauseUntil = config.clipboard.pauseUntil
-        applicationRules = config.clipboard.applicationRules
-        ignoredApps = config.clipboard.ignoredApps
-        rebuildIgnoredAppRows()
-        restoreAfterPaste = config.clipboard.restoreAfterPaste
-        joinSeparator = config.clipboard.joinSeparator
-        panelSize = config.clipboard.panelSize
-        panelPosition = config.clipboard.panelPosition
-        panelAppearance = config.clipboard.panelAppearance
-        returnAction = config.clipboard.returnAction
+        setIfChanged(\.clipboardEnabled, to: config.clipboard.enabled)
+        setIfChanged(\.retentionDays, to: config.clipboard.retentionDays)
+        setIfChanged(\.maxItems, to: config.clipboard.maxItems)
+        setIfChanged(\.maxItemMB, to: config.clipboard.maxItemMB)
+        setIfChanged(\.recordImages, to: config.clipboard.recordImages)
+        setIfChanged(\.skipConcealed, to: config.clipboard.skipConcealed)
+        setIfChanged(\.skipTransient, to: config.clipboard.skipTransient)
+        setIfChanged(\.sensitiveHandling, to: config.clipboard.sensitiveHandling)
+        setIfChanged(\.sensitiveTTLMinutes, to: config.clipboard.sensitiveTTLMinutes)
+        setIfChanged(\.clipboardPauseUntil, to: config.clipboard.pauseUntil)
+        setIfChanged(\.applicationRules, to: config.clipboard.applicationRules)
+        let newIgnoredApps = config.clipboard.ignoredApps
+        let ignoredAppsChanged = ignoredApps != newIgnoredApps
+        if ignoredAppsChanged {
+            ignoredApps = newIgnoredApps
+        }
+        if !hasLoadedOnce || ignoredAppsChanged {
+            rebuildIgnoredAppRows()
+        }
+        setIfChanged(\.restoreAfterPaste, to: config.clipboard.restoreAfterPaste)
+        setIfChanged(\.joinSeparator, to: config.clipboard.joinSeparator)
+        setIfChanged(\.panelSize, to: config.clipboard.panelSize)
+        setIfChanged(\.panelPosition, to: config.clipboard.panelPosition)
+        setIfChanged(\.panelAppearance, to: config.clipboard.panelAppearance)
+        setIfChanged(\.returnAction, to: config.clipboard.returnAction)
 
-        profiles = config.profiles
-        activeProfileID = config.activeProfileID
+        setIfChanged(\.profiles, to: config.profiles)
+        setIfChanged(\.activeProfileID, to: config.activeProfileID)
 
         // The file stores bindings sorted by key; the list shows them by application
-        // name. Sorting here keeps the order stable when the file changes underneath us.
-        rows = (config.activeProfile?.allBindings ?? []).map {
-            makeRow(id: $0.id, key: $0.key, target: $0.target)
+        // name. Only rebuild rows and recompute conflicts when the active bindings
+        // actually differ from what is already displayed.
+        let targetBindings = config.activeProfile?.allBindings ?? []
+        let rowsMatchTarget: Bool = {
+            guard hasLoadedOnce, rows.count == targetBindings.count else { return false }
+            let targetByID = Dictionary(
+                targetBindings.map { ($0.id, $0) },
+                uniquingKeysWith: { first, _ in first }
+            )
+            return rows.allSatisfy { row in
+                guard let binding = targetByID[row.id] else { return false }
+                return binding.key == row.key && binding.target == row.target
+            }
+        }()
+        if !rowsMatchTarget {
+            let newRows = sortedRows(targetBindings.map {
+                makeRow(id: $0.id, key: $0.key, target: $0.target)
+            })
+            setIfChanged(\.rows, to: newRows)
+            recomputeConflicts()
         }
-        sortRows()
-        recomputeConflicts()
+
+        hasLoadedOnce = true
         refreshProfileRecoveryState()
         refreshClipboardStats()
         refreshStatus()
@@ -232,9 +264,25 @@ final class SettingsModel: ObservableObject {
     /// to press 清空.
     func refreshClipboardStats() {
         let store = ClipboardManager.shared.store
-        store.whenLoaded {
-            store.statistics { [weak self] stats in self?.stats = stats }
+        store.whenLoaded { [weak self] in
+            guard self != nil else { return }
+            store.statistics { [weak self] stats in self?.applyStats(stats) }
         }
+    }
+
+    private func applyStats(_ newStats: ClipStore.Statistics) {
+        guard stats != newStats else { return }
+        diskUsage = Self.formatBytes(newStats.diskBytes)
+        payloadUsage = Self.formatBytes(newStats.payloadBytes)
+        thumbnailUsage = Self.formatBytes(newStats.thumbnailBytes)
+        searchUsage = Self.formatBytes(newStats.searchBytes)
+        kindBreakdown = ClipKind.allCases
+            .compactMap { kind in
+                guard let count = newStats.counts[kind], count > 0 else { return nil }
+                return (kind: kind, count: count)
+            }
+            .sorted { $0.count > $1.count }
+        stats = newStats
     }
 
     /// Deletes payload, thumbnail and search files no record points at any more.
@@ -307,7 +355,7 @@ final class SettingsModel: ObservableObject {
         panel.message = "选择不记录剪贴板的应用"
         guard panel.runModal() == .OK, let url = panel.url else { return }
 
-        guard let bundleID = Bundle(url: url)?.bundleIdentifier else {
+        guard let bundleID = AppCatalog.bundleIdentifier(at: url) else {
             let alert = NSAlert()
             alert.messageText = "这个应用没有 bundle identifier"
             alert.informativeText = "无法识别复制来源，所以没办法忽略它。"
@@ -318,7 +366,7 @@ final class SettingsModel: ObservableObject {
     }
 
     private func rebuildIgnoredAppRows() {
-        ignoredAppRows = ignoredApps.map { bundleID in
+        let newRows = ignoredApps.map { bundleID in
             guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else {
                 return IgnoredAppRow(bundleID: bundleID, displayName: bundleID, icon: nil)
             }
@@ -326,14 +374,16 @@ final class SettingsModel: ObservableObject {
             // holds one instance per application, so setting `size` here would shrink
             // the image every other view draws — which is how the panel's 27pt icons
             // ended up blurry after a visit to this window. The row asks for 16pt
-            // through `.resizable().frame(…)` instead.
+            // through `.resizable().frame(…)` instead. Pass the already-resolved path
+            // directly to avoid a second LaunchServices lookup on cache miss.
             return IgnoredAppRow(
                 bundleID: bundleID,
                 displayName: url.deletingPathExtension().lastPathComponent,
-                icon: AppIconCache.shared.appIcon(bundleID: bundleID)
+                icon: AppIconCache.shared.fileIcon(path: url.path)
             )
         }
         .sorted { $0.displayName.localizedStandardCompare($1.displayName) == .orderedAscending }
+        setIfChanged(\.ignoredAppRows, to: newRows)
     }
 
     /// Actions with no key bound to them yet, so the settings screen can offer to add
@@ -389,11 +439,11 @@ final class SettingsModel: ObservableObject {
     }
 
     /// Cheap, and called from the places that already know something changed.
-    func refreshStatus() {
-        accessibilityGranted = Permissions.isTrusted
-        tapRunning = HyperTap.shared.isHealthy
-        updateStatus = delegate?.updateStatus
-        inApplicationsFolder = InstallLocation.isInApplicationsFolder
+    func refreshStatus(trusted: Bool? = nil, tapRunning: Bool? = nil) {
+        setIfChanged(\.accessibilityGranted, to: trusted ?? Permissions.isTrusted)
+        setIfChanged(\.tapRunning, to: tapRunning ?? HyperTap.shared.isHealthy)
+        setIfChanged(\.updateStatus, to: delegate?.updateStatus)
+        setIfChanged(\.inApplicationsFolder, to: InstallLocation.isInApplicationsFolder)
     }
 
     func checkForUpdates() {
@@ -439,9 +489,12 @@ final class SettingsModel: ObservableObject {
             reload()
             return
         }
-        profiles = config.profiles
-        activeProfileID = config.activeProfileID
-        recomputeConflicts()
+        let profilesChanged = config.profiles != profiles || config.activeProfileID != activeProfileID
+        setIfChanged(\.profiles, to: config.profiles)
+        setIfChanged(\.activeProfileID, to: config.activeProfileID)
+        if profilesChanged {
+            recomputeConflicts()
+        }
     }
 
     private func recomputeConflicts() {
@@ -451,12 +504,21 @@ final class SettingsModel: ObservableObject {
             let key = Keys.canonicalName(for: row.key) ?? row.key.lowercased()
             if !seen.insert(key).inserted { duplicates.insert(key) }
         }
-        duplicateKeys = duplicates
+        setIfChanged(\.duplicateKeys, to: duplicates)
         guard let profile = currentRowsProfile() else {
-            shortcutConflicts = []
+            conflictsByBindingID = [:]
+            setIfChanged(\.shortcutConflicts, to: [])
             return
         }
-        shortcutConflicts = ShortcutConflictEngine.evaluate(profile: profile) { target in
+        var availabilityByTarget: [String: Bool] = [:]
+        availabilityByTarget.reserveCapacity(rows.count)
+        for row in rows where row.action == nil {
+            availabilityByTarget[row.target] = !row.missing
+        }
+        let evaluated = ShortcutConflictEngine.evaluate(profile: profile) { target in
+            if let available = availabilityByTarget[target] {
+                return available
+            }
             let isPath = target.hasPrefix("/") || target.hasPrefix("~") || target.hasSuffix(".app")
             if isPath {
                 return FileManager.default.fileExists(
@@ -465,6 +527,16 @@ final class SettingsModel: ObservableObject {
             }
             return NSWorkspace.shared.urlForApplication(withBundleIdentifier: target) != nil
         }
+        var byID: [UUID: [ShortcutConflict]] = [:]
+        for conflict in evaluated {
+            for id in conflict.bindingIDs {
+                if byID[id]?.last?.id != conflict.id {
+                    byID[id, default: []].append(conflict)
+                }
+            }
+        }
+        conflictsByBindingID = byID
+        setIfChanged(\.shortcutConflicts, to: evaluated)
     }
 
     private func currentRowsProfile() -> ShortcutProfile? {
@@ -482,7 +554,7 @@ final class SettingsModel: ObservableObject {
     }
 
     func conflicts(for row: BindingRow) -> [ShortcutConflict] {
-        shortcutConflicts.filter { $0.bindingIDs.contains(row.id) }
+        conflictsByBindingID[row.id] ?? []
     }
 
     // MARK: - Profiles
@@ -663,8 +735,8 @@ final class SettingsModel: ObservableObject {
     }
 
     private func refreshProfileRecoveryState() {
-        hasImportRecovery = ConfigStore.hasImportRecovery
-        hasDowngradeRecovery = ConfigStore.hasDowngradeRecovery
+        setIfChanged(\.hasImportRecovery, to: ConfigStore.hasImportRecovery)
+        setIfChanged(\.hasDowngradeRecovery, to: ConfigStore.hasDowngradeRecovery)
         if hasDowngradeRecovery, profileNotice == nil {
             profileNotice = "发现可恢复的完整 Profile 快照；可在“导入 / 导出”菜单中确认恢复"
         }
@@ -750,7 +822,7 @@ final class SettingsModel: ObservableObject {
         panel.message = "选择要绑定快捷键的应用"
         guard panel.runModal() == .OK, let url = panel.url else { return }
 
-        let target = Bundle(url: url)?.bundleIdentifier ?? url.path
+        let target = AppCatalog.bundleIdentifier(at: url) ?? url.path
         guard !rows.contains(where: { $0.target == target }) else { return }
         let name = url.deletingPathExtension().lastPathComponent
         rows.append(makeRow(key: suggestKey(for: name), target: target))
@@ -774,7 +846,11 @@ final class SettingsModel: ObservableObject {
     /// Built-in actions first, then applications by name. They are a different kind of
     /// thing from "open an app", and mixing them alphabetically buries them.
     private func sortRows() {
-        rows.sort { lhs, rhs in
+        rows = sortedRows(rows)
+    }
+
+    private func sortedRows(_ input: [BindingRow]) -> [BindingRow] {
+        input.sorted { lhs, rhs in
             switch (lhs.action, rhs.action) {
             case (.some(let a), .some(let b)):
                 let order = BuiltinAction.allCases
@@ -814,7 +890,7 @@ final class SettingsModel: ObservableObject {
             )
         }
 
-        let isPath = target.hasPrefix("/") || target.hasSuffix(".app")
+        let isPath = target.hasPrefix("/") || target.hasPrefix("~") || target.hasSuffix(".app")
         let url: URL? = isPath
             ? URL(fileURLWithPath: (target as NSString).expandingTildeInPath)
             : NSWorkspace.shared.urlForApplication(withBundleIdentifier: target)
@@ -825,10 +901,9 @@ final class SettingsModel: ObservableObject {
                               icon: nil, missing: true)
         }
         // Same shared instance the menu bar and the clipboard panel draw, so it is left
-        // at its natural size; the row scales it with `.resizable().frame(…)`.
-        let icon = isPath
-            ? AppIconCache.shared.fileIcon(path: url.path)
-            : AppIconCache.shared.appIcon(bundleID: target)
+        // at its natural size; the row scales it with `.resizable().frame(…)`. Pass the
+        // already-resolved path directly to avoid a second LaunchServices lookup.
+        let icon = AppIconCache.shared.fileIcon(path: url.path)
         return BindingRow(
             id: id,
             key: key,
@@ -866,16 +941,7 @@ final class SettingsModel: ObservableObject {
     /// application should react to a tap. See `HIDRemapper.beginRecordingWindow`.
     func startRecordingWindow(seconds: Int = 20) {
         HIDRemapper.beginRecordingWindow(seconds: TimeInterval(seconds))
-        recordingSecondsLeft = seconds
-        recordingTimer?.invalidate()
-        recordingTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] timer in
-            guard let self else { return timer.invalidate() }
-            recordingSecondsLeft -= 1
-            if recordingSecondsLeft <= 0 {
-                timer.invalidate()
-                self.recordingTimer = nil
-            }
-        }
+        startRecordingCountdownTimer(remainingSeconds: max(0, seconds))
     }
 
     func cancelRecordingWindow() {
@@ -883,5 +949,43 @@ final class SettingsModel: ObservableObject {
         recordingTimer = nil
         recordingSecondsLeft = 0
         HIDRemapper.endRecordingWindow()
+    }
+
+    private func syncRecordingWindowCountdown() {
+        let remaining = HIDRemapper.recordingWindowRemainingSeconds
+        guard remaining > 0 else {
+            recordingTimer?.invalidate()
+            recordingTimer = nil
+            setIfChanged(\.recordingSecondsLeft, to: 0)
+            return
+        }
+        if recordingTimer == nil {
+            startRecordingCountdownTimer(remainingSeconds: remaining)
+        } else {
+            setIfChanged(\.recordingSecondsLeft, to: remaining)
+        }
+    }
+
+    private func startRecordingCountdownTimer(remainingSeconds: Int) {
+        recordingTimer?.invalidate()
+        recordingTimer = nil
+        guard remainingSeconds > 0 else {
+            setIfChanged(\.recordingSecondsLeft, to: 0)
+            return
+        }
+        setIfChanged(\.recordingSecondsLeft, to: remainingSeconds)
+        let timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] timer in
+            guard let self else { return timer.invalidate() }
+            let remaining = HIDRemapper.recordingWindowRemainingSeconds
+            if remaining <= 0 {
+                self.recordingSecondsLeft = 0
+                timer.invalidate()
+                self.recordingTimer = nil
+            } else {
+                self.recordingSecondsLeft = remaining
+            }
+        }
+        timer.tolerance = 0.1
+        recordingTimer = timer
     }
 }

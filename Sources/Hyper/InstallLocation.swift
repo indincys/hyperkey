@@ -11,10 +11,12 @@ import os
 enum InstallLocation {
     private static let log = Logger(subsystem: Hyper.subsystem, category: "install")
 
-    static var isInApplicationsFolder: Bool {
+    /// Cached once per process: moving the app into `/Applications` relaunches a new
+    /// process, so the running bundle's resolved path cannot change at runtime.
+    static let isInApplicationsFolder: Bool = {
         let path = Bundle.main.bundleURL.resolvingSymlinksInPath().path
         return path.hasPrefix("/Applications/") || path.hasPrefix(NSHomeDirectory() + "/Applications/")
-    }
+    }()
 
     /// Returns true if a move was performed (the app relaunches and this process exits).
     @discardableResult
