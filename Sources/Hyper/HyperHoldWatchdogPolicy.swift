@@ -124,8 +124,8 @@ enum HyperHoldWatchdogPolicy {
     /// the tap evidently *is* receiving these events (it saw the trigger), so it says
     /// nothing about this hold. Some application holding secure input for good is a known
     /// macOS failure, and ending every hold under it would take Hyper away for no reason.
-    static func secureInputInterrupted(atPress: Bool, now: Bool) -> Bool {
-        now && !atPress
+    static func secureInputInterrupted(atPress: Bool, now: @autoclosure () -> Bool) -> Bool {
+        !atPress && now()
     }
 
     // MARK: - Per-keystroke recheck

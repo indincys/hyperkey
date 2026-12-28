@@ -1,6 +1,7 @@
 import Foundation
 import IOKit
 import IOKit.hid
+import IOKit.hidsystem
 import os
 
 /// Caps Lock as the keyboard itself reports it: below the `hidutil` remap, below every
@@ -21,8 +22,12 @@ import os
 ///
 /// Two channels, used for different things:
 ///
-///   * **Value callbacks** — every press and release of Caps Lock (or a real F19), as it
-///     happens. This is what starts and ends holds once `HardwareTriggerTrust` is earned.
+///   * **Value callbacks** — registered per keyboard with input-value matching scoped to
+///     Caps Lock (0x39) and F19 (0x6E) whenever the device exposes those elements, so
+///     ordinary typing, media keys, rollover slots, and LED changes never wake
+///     `HyperTap.queue`. Exotic keyboards without discrete trigger elements fall back to
+///     the full keyboard usage page (0x07), and `widenFilteringIfNeeded()` can widen any
+///     narrowly filtered device once if expected hardware reports ever go missing.
 ///   * **Polling** (`polledDown`) — the element's current value, read on demand. Kept as
 ///     a cross-check for the watchdog: a release whose callback was somehow missed still
 ///     reads as "up" here.
@@ -30,10 +35,38 @@ import os
 /// Confined to the queue it was created with — `HyperTap.queue` — which is also where
 /// IOKit delivers every callback.
 final class PhysicalTriggerMonitor {
+    private static let capsLockUsage: UInt32 = 0x39
+    private static let f19Usage: UInt32 = 0x6E
+
     /// Caps Lock (0x39) as it is before the remap, and a genuine F19 key (0x6E) should a
     /// keyboard actually have one.
-    static let triggerUsages: Set<UInt32> = [0x39, 0x6E]
+    static let triggerUsages: Set<UInt32> = [capsLockUsage, f19Usage]
     private static let keyboardUsagePage: UInt32 = 0x07
+
+    private static let triggerMatching: [[String: UInt32]] = [
+        [
+            kIOHIDElementUsagePageKey: keyboardUsagePage,
+            kIOHIDElementUsageKey: capsLockUsage,
+        ],
+        [
+            kIOHIDElementUsagePageKey: keyboardUsagePage,
+            kIOHIDElementUsageKey: f19Usage,
+        ],
+    ]
+    private static let keyboardPageMatching: [String: UInt32] = [
+        kIOHIDElementUsagePageKey: keyboardUsagePage,
+    ]
+
+    private final class WeakBox {
+        weak var monitor: PhysicalTriggerMonitor?
+        init(_ monitor: PhysicalTriggerMonitor) { self.monitor = monitor }
+    }
+
+    private static let inputValueCallback: IOHIDValueCallback = { context, _, _, value in
+        guard let context else { return }
+        Unmanaged<WeakBox>.fromOpaque(context).takeUnretainedValue()
+            .monitor?.valueArrived(value)
+    }
 
     private struct Press: Hashable {
         let device: UInt64
@@ -41,16 +74,26 @@ final class PhysicalTriggerMonitor {
     }
 
     private struct Device {
+        /// The original handle handed to `deviceAdded` / `deviceRemoved` by `IOHIDManager`.
+        let managerHandle: IOHIDDevice
+        /// The active, open `IOHIDDevice` receiving input value callbacks and polls.
+        /// Identical to `managerHandle` unless `widenFilteringIfNeeded()` recreated it.
         let handle: IOHIDDevice
         let name: String
         let triggerElements: [IOHIDElement]
+        let narrowlyFiltered: Bool
     }
 
     private let queue: DispatchQueue
     private let log = Logger(subsystem: Hyper.subsystem, category: "hid.trigger")
     private var manager: IOHIDManager?
     private var devices: [UInt64: Device] = [:]
+    /// Cached `ObjectIdentifier(activeHandle) -> registryID` so `valueArrived` never pays
+    /// an `IORegistryEntryGetRegistryEntryID` IPC per trigger press/release, and stale
+    /// callbacks from cancelled handles are ignored immediately.
+    private var deviceIDs: [ObjectIdentifier: UInt64] = [:]
     private var pressed: Set<Press> = []
+    private var filteringWidened = false
 
     /// Whether the keyboards are open for listening. False without Input Monitoring
     /// permission, in which case every caller falls back to the event stream alone.
@@ -63,6 +106,15 @@ final class PhysicalTriggerMonitor {
         self.queue = queue
     }
 
+    deinit {
+        for device in devices.values {
+            IOHIDDeviceCancel(device.handle)
+        }
+        if let manager {
+            IOHIDManagerCancel(manager)
+        }
+    }
+
     /// Whether any keyboard currently reports a trigger key down, per the callbacks.
     var isDown: Bool {
         dispatchPrecondition(condition: .onQueue(queue))
@@ -73,35 +125,47 @@ final class PhysicalTriggerMonitor {
         dispatchPrecondition(condition: .onQueue(queue))
         guard manager == nil else { return }
 
-        let manager = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(kIOHIDOptionsTypeNone))
+        let access = IOHIDCheckAccess(kIOHIDRequestTypeListenEvent)
+        guard access == kIOHIDAccessTypeGranted else {
+            log.error("""
+                cannot listen to keyboards (Input Monitoring permission \
+                \(access == kIOHIDAccessTypeDenied ? "denied" : "unknown", privacy: .public)) — \
+                the hyper key falls back to the event stream
+                """)
+            return
+        }
+
+        // `independentDevices` keeps the manager from opening or activating devices
+        // behind our back, so `deviceAdded` can inspect each keyboard's elements, set
+        // per-device input-value matching, and register its callback *before* calling
+        // `IOHIDDeviceActivate` (IOKit asserts if either is called after activation).
+        let manager = IOHIDManagerCreate(
+            kCFAllocatorDefault,
+            IOHIDManagerOptions.independentDevices.rawValue
+        )
         IOHIDManagerSetDeviceMatching(manager, [
-            kIOHIDDeviceUsagePageKey as String: 1,  // Generic Desktop
-            kIOHIDDeviceUsageKey as String: 6,      // Keyboard
+            kIOHIDDeviceUsagePageKey: 1,  // Generic Desktop
+            kIOHIDDeviceUsageKey: 6,      // Keyboard
         ] as CFDictionary)
 
-        let context = Unmanaged.passUnretained(self).toOpaque()
+        let box = Unmanaged.passRetained(WeakBox(self))
+        let raw = box.toOpaque()
         IOHIDManagerRegisterDeviceMatchingCallback(manager, { context, _, _, device in
             guard let context else { return }
-            Unmanaged<PhysicalTriggerMonitor>.fromOpaque(context).takeUnretainedValue()
-                .deviceAdded(device)
-        }, context)
+            Unmanaged<WeakBox>.fromOpaque(context).takeUnretainedValue()
+                .monitor?.deviceAdded(device)
+        }, raw)
         IOHIDManagerRegisterDeviceRemovalCallback(manager, { context, _, _, device in
             guard let context else { return }
-            Unmanaged<PhysicalTriggerMonitor>.fromOpaque(context).takeUnretainedValue()
-                .deviceRemoved(device)
-        }, context)
-        // No input-value matching on purpose. Keyboards that report keys as an array
-        // deliver Caps Lock through elements a usage filter may not match, and a filter
-        // that silently matched nothing would look exactly like "Caps Lock never pressed".
-        // Filtering in `valueArrived` costs one cheap callback per keystroke.
-        IOHIDManagerRegisterInputValueCallback(manager, { context, _, _, value in
-            guard let context else { return }
-            Unmanaged<PhysicalTriggerMonitor>.fromOpaque(context).takeUnretainedValue()
-                .valueArrived(value)
-        }, context)
+            Unmanaged<WeakBox>.fromOpaque(context).takeUnretainedValue()
+                .monitor?.deviceRemoved(device)
+        }, raw)
 
         let result = IOHIDManagerOpen(manager, IOOptionBits(kIOHIDOptionsTypeNone))
         guard result == kIOReturnSuccess else {
+            IOHIDManagerRegisterDeviceMatchingCallback(manager, nil, nil)
+            IOHIDManagerRegisterDeviceRemovalCallback(manager, nil, nil)
+            box.release()
             log.error("""
                 cannot listen to keyboards (IOHIDManagerOpen \(result)); Input Monitoring \
                 permission is probably missing — the hyper key falls back to the event stream
@@ -109,35 +173,131 @@ final class PhysicalTriggerMonitor {
             return
         }
         IOHIDManagerSetDispatchQueue(manager, queue)
-        IOHIDManagerActivate(manager)
+        IOHIDManagerSetCancelHandler(manager) {
+            IOHIDManagerClose(manager, IOOptionBits(kIOHIDOptionsTypeNone))
+            Unmanaged<WeakBox>.fromOpaque(raw).release()
+        }
         self.manager = manager
         isRunning = true
+        IOHIDManagerActivate(manager)
         log.notice("listening to keyboards for the physical hyper key")
+    }
+
+    func stop() {
+        dispatchPrecondition(condition: .onQueue(queue))
+        guard let manager else { return }
+        self.manager = nil
+        isRunning = false
+        for device in devices.values {
+            IOHIDDeviceCancel(device.handle)
+        }
+        devices.removeAll()
+        deviceIDs.removeAll()
+        pressed.removeAll()
+        IOHIDManagerCancel(manager)
+    }
+
+    /// Widens any trigger-only filtered keyboards to the full keyboard usage page (0x07)
+    /// once. Called if expected hardware reports go missing while listening, guaranteeing
+    /// compatibility with keyboards whose Caps Lock reports arrive on an unexpected element.
+    func widenFilteringIfNeeded() {
+        dispatchPrecondition(condition: .onQueue(queue))
+        guard isRunning, !filteringWidened else { return }
+        filteringWidened = true
+
+        var widenedCount = 0
+        for (id, entry) in devices where entry.narrowlyFiltered {
+            let service = IOHIDDeviceGetService(entry.handle)
+            guard service != 0,
+                  let fresh = IOHIDDeviceCreate(kCFAllocatorDefault, service)
+            else { continue }
+
+            let openResult = IOHIDDeviceOpen(fresh, IOOptionBits(kIOHIDOptionsTypeNone))
+            guard openResult == kIOReturnSuccess else {
+                log.warning("could not reopen \(entry.name, privacy: .public) to widen HID filter (\(openResult))")
+                continue
+            }
+
+            let elements = Self.triggerElements(for: fresh)
+            configureAndActivate(fresh, narrowFilter: false)
+
+            deviceIDs.removeValue(forKey: ObjectIdentifier(entry.handle))
+            deviceIDs[ObjectIdentifier(fresh)] = id
+            devices[id] = Device(
+                managerHandle: entry.managerHandle,
+                handle: fresh,
+                name: entry.name,
+                triggerElements: elements,
+                narrowlyFiltered: false
+            )
+            IOHIDDeviceCancel(entry.handle)
+            widenedCount += 1
+        }
+
+        if widenedCount > 0 {
+            log.notice("widened HID input filter to full keyboard usage page for \(widenedCount) keyboard(s)")
+        }
     }
 
     // MARK: - Callbacks
 
     private func deviceAdded(_ device: IOHIDDevice) {
         dispatchPrecondition(condition: .onQueue(queue))
+        guard isRunning else { return }
+
         let id = Self.registryID(of: device)
-        let elements = (IOHIDDeviceCopyMatchingElements(
-            device,
-            [kIOHIDElementUsagePageKey as String: Self.keyboardUsagePage] as CFDictionary,
-            IOOptionBits(kIOHIDOptionsTypeNone)
-        ) as? [IOHIDElement] ?? []).filter {
-            Self.triggerUsages.contains(IOHIDElementGetUsage($0))
+        if let existing = devices[id],
+           existing.managerHandle === device || existing.handle === device {
+            return
         }
+
+        let openResult = IOHIDDeviceOpen(device, IOOptionBits(kIOHIDOptionsTypeNone))
         let name = IOHIDDeviceGetProperty(device, kIOHIDProductKey as CFString) as? String ?? "?"
-        devices[id] = Device(handle: device, name: name, triggerElements: elements)
-        log.info("keyboard attached: \(name, privacy: .public), \(elements.count) trigger element(s)")
+        guard openResult == kIOReturnSuccess else {
+            log.warning("cannot open keyboard \(name, privacy: .public) (IOHIDDeviceOpen \(openResult))")
+            if openResult == kIOReturnNotPermitted, devices.isEmpty {
+                log.error("Input Monitoring not permitted for keyboard HID device; stopping monitor so start() can retry")
+                stop()
+            }
+            return
+        }
+
+        if let existing = devices.removeValue(forKey: id) {
+            deviceIDs.removeValue(forKey: ObjectIdentifier(existing.handle))
+            IOHIDDeviceCancel(existing.handle)
+        }
+
+        let elements = Self.triggerElements(for: device)
+        let narrow = !filteringWidened && !elements.isEmpty
+        configureAndActivate(device, narrowFilter: narrow)
+
+        devices[id] = Device(
+            managerHandle: device,
+            handle: device,
+            name: name,
+            triggerElements: elements,
+            narrowlyFiltered: narrow
+        )
+        deviceIDs[ObjectIdentifier(device)] = id
+        log.info("""
+            keyboard attached: \(name, privacy: .public), \(elements.count) trigger element(s), \
+            filter=\(narrow ? "trigger-only" : "keyboard-page", privacy: .public)
+            """)
     }
 
     /// Unplugging a keyboard — or a Bluetooth one dropping out — mid-press sends no
     /// release. Whatever that device had down is up now, by definition.
     private func deviceRemoved(_ device: IOHIDDevice) {
         dispatchPrecondition(condition: .onQueue(queue))
-        let id = Self.registryID(of: device)
-        let name = devices.removeValue(forKey: id)?.name ?? "?"
+        let id = deviceIDs.removeValue(forKey: ObjectIdentifier(device))
+            ?? devices.first(where: { $0.value.managerHandle === device })?.key
+            ?? Self.registryID(of: device)
+        let removed = devices.removeValue(forKey: id)
+        if let removed {
+            deviceIDs.removeValue(forKey: ObjectIdentifier(removed.handle))
+            IOHIDDeviceCancel(removed.handle)
+        }
+        let name = removed?.name ?? "?"
         let wasDown = !pressed.isEmpty
         pressed = pressed.filter { $0.device != id }
         log.info("keyboard detached: \(name, privacy: .public)")
@@ -147,14 +307,33 @@ final class PhysicalTriggerMonitor {
         }
     }
 
+    private func configureAndActivate(_ device: IOHIDDevice, narrowFilter: Bool) {
+        if narrowFilter {
+            IOHIDDeviceSetInputValueMatchingMultiple(device, Self.triggerMatching as CFArray)
+        } else {
+            IOHIDDeviceSetInputValueMatching(device, Self.keyboardPageMatching as CFDictionary)
+        }
+        let raw = Unmanaged.passRetained(WeakBox(self)).toOpaque()
+        IOHIDDeviceRegisterInputValueCallback(device, Self.inputValueCallback, raw)
+        IOHIDDeviceSetDispatchQueue(device, queue)
+        IOHIDDeviceSetCancelHandler(device) {
+            IOHIDDeviceClose(device, IOOptionBits(kIOHIDOptionsTypeNone))
+            Unmanaged<WeakBox>.fromOpaque(raw).release()
+        }
+        IOHIDDeviceActivate(device)
+    }
+
     private func valueArrived(_ value: IOHIDValue) {
         dispatchPrecondition(condition: .onQueue(queue))
         let element = IOHIDValueGetElement(value)
         guard IOHIDElementGetUsagePage(element) == Self.keyboardUsagePage else { return }
         let usage = IOHIDElementGetUsage(element)
-        guard Self.triggerUsages.contains(usage) else { return }
+        guard usage == Self.capsLockUsage || usage == Self.f19Usage else { return }
 
-        let press = Press(device: Self.registryID(of: IOHIDElementGetDevice(element)), usage: usage)
+        let device = IOHIDElementGetDevice(element)
+        guard let deviceID = deviceIDs[ObjectIdentifier(device)] else { return }
+
+        let press = Press(device: deviceID, usage: usage)
         let wasDown = !pressed.isEmpty
         if IOHIDValueGetIntegerValue(value) != 0 {
             pressed.insert(press)
@@ -241,11 +420,24 @@ final class PhysicalTriggerMonitor {
 
     // MARK: - Helpers
 
+    private static func triggerElements(for device: IOHIDDevice) -> [IOHIDElement] {
+        (IOHIDDeviceCopyMatchingElements(
+            device,
+            keyboardPageMatching as CFDictionary,
+            IOOptionBits(kIOHIDOptionsTypeNone)
+        ) as? [IOHIDElement] ?? []).filter {
+            let usage = IOHIDElementGetUsage($0)
+            return usage == capsLockUsage || usage == f19Usage
+        }
+    }
+
     private static func integerValue(device: IOHIDDevice, element: IOHIDElement) -> CFIndex? {
-        let pointer = UnsafeMutablePointer<Unmanaged<IOHIDValue>>.allocate(capacity: 1)
-        defer { pointer.deallocate() }
-        guard IOHIDDeviceGetValue(device, element, pointer) == kIOReturnSuccess else { return nil }
-        return IOHIDValueGetIntegerValue(pointer.pointee.takeUnretainedValue())
+        withUnsafeTemporaryAllocation(of: Unmanaged<IOHIDValue>.self, capacity: 1) { buffer in
+            guard let baseAddress = buffer.baseAddress,
+                  IOHIDDeviceGetValue(device, element, baseAddress) == kIOReturnSuccess
+            else { return nil }
+            return IOHIDValueGetIntegerValue(baseAddress.pointee.takeUnretainedValue())
+        }
     }
 
     private static func registryID(of device: IOHIDDevice) -> UInt64 {

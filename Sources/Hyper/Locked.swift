@@ -1,4 +1,4 @@
-import Foundation
+import os
 
 /// A value that more than one thread reads and writes, behind a lock.
 ///
@@ -7,28 +7,21 @@ import Foundation
 /// writes and the tap reads, and two things the launcher knows that the tap needs. Every
 /// access is a short copy in or out; nothing runs under the lock.
 final class Locked<Value>: @unchecked Sendable {
-    private var value: Value
-    private let lock = NSLock()
+    private let lock: OSAllocatedUnfairLock<Value>
 
     init(_ value: Value) {
-        self.value = value
+        self.lock = OSAllocatedUnfairLock(uncheckedState: value)
     }
 
     var current: Value {
-        lock.lock()
-        defer { lock.unlock() }
-        return value
+        lock.withLockUnchecked { $0 }
     }
 
     func set(_ newValue: Value) {
-        lock.lock()
-        value = newValue
-        lock.unlock()
+        lock.withLockUnchecked { $0 = newValue }
     }
 
-    func mutate<R>(_ body: (inout Value) -> R) -> R {
-        lock.lock()
-        defer { lock.unlock() }
-        return body(&value)
+    func mutate<R>(_ body: (inout Value) throws -> R) rethrows -> R {
+        try lock.withLockUnchecked(body)
     }
 }

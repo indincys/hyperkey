@@ -41,6 +41,20 @@ enum Keys {
         63: .maskSecondaryFn,
     ]
 
+    /// Direct-switch counterpart to `modifierFlags` for the hot `flagsChanged` path:
+    /// zero dictionary hashing across the 9 modifier key codes.
+    @inline(__always)
+    static func modifierFlag(for key: CGKeyCode) -> CGEventFlags? {
+        switch key {
+        case 54, 55: return .maskCommand
+        case 56, 60: return .maskShift
+        case 58, 61: return .maskAlternate
+        case 59, 62: return .maskControl
+        case 63: return .maskSecondaryFn
+        default: return nil
+        }
+    }
+
     static let byName: [String: CGKeyCode] = [
         "a": 0, "s": 1, "d": 2, "f": 3, "h": 4, "g": 5, "z": 6, "x": 7, "c": 8, "v": 9,
         "b": 11, "q": 12, "w": 13, "e": 14, "r": 15, "y": 16, "t": 17,
@@ -79,7 +93,7 @@ enum Keys {
         if code == hyperTrigger {
             return "F19 是 Hyper 的 Caps Lock 触发键，不能同时用作 Profile 快捷键。"
         }
-        if modifierFlags[code] != nil {
+        if modifierFlag(for: code) != nil {
             return "这个按键是系统修饰键，只产生状态事件，不能作为 Hyper 动作键。"
         }
         return nil

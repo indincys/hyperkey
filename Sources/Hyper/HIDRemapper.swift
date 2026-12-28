@@ -25,6 +25,8 @@ enum HIDRemapper {
     /// to during a recording window. See `beginRecordingWindow`.
     private static let tapKeyUsage: UInt64 = 0x7000_0006D
 
+    private static let userKeyMappingKey = kIOHIDUserKeyUsageMapKey as CFString
+
     /// Everything that reads or writes `UserKeyMapping` runs here, in order.
     ///
     /// The list is a single system-wide property and every write is a whole-list replace,
@@ -32,14 +34,15 @@ enum HIDRemapper {
     /// overlap is real: a keyboard attaching schedules a reapply while quit is restoring
     /// the baseline, and the reapply that lands last leaves Caps Lock remapped to a key
     /// belonging to a process that no longer exists.
-    private static let queue = DispatchQueue(label: "\(Hyper.subsystem).hid")
+    private static let queue = DispatchQueue(label: "\(Hyper.subsystem).hid", qos: .utility)
     private static var notifyPort: IONotificationPortRef?
     private static var matchIterator: io_iterator_t = 0
     private static var terminateIterator: io_iterator_t = 0
 
     /// Queue-confined. `dispatchPrecondition` in every accessor is what keeps that true
     /// as the file changes.
-    private static var reapplyWorkItem: DispatchWorkItem?
+    private static var reapplyTimer: DispatchSourceTimer?
+    private static var reapplyForce = false
 
     /// Set the instant `restore()` is entered, so every later `apply()` is a no-op.
     ///
@@ -70,12 +73,52 @@ enum HIDRemapper {
     private static var foreignMappings: [Mapping] = []
     private static var baselineCaptured = false
 
-    private struct Mapping: Sendable {
+    private struct Mapping: Hashable, Sendable {
         let src: UInt64
         let dst: UInt64
         var json: String {
             "{\"HIDKeyboardModifierMappingSrc\":\(src),\"HIDKeyboardModifierMappingDst\":\(dst)}"
         }
+    }
+
+    // MARK: - In-process IOHIDEventSystemClient
+
+    /// Resolved once via `dlsym` so `UserKeyMapping` reads and writes run in-process
+    /// (<0.2ms, zero `fork+exec`), falling back to `/usr/bin/hidutil` if any symbol is
+    /// unavailable or a call fails.
+    private struct EventSystemClientAPI {
+        typealias CreateSimpleClientFn = @convention(c) (CFAllocator?) -> Unmanaged<CFTypeRef>?
+        typealias CopyPropertyFn = @convention(c) (CFTypeRef, CFString) -> Unmanaged<CFTypeRef>?
+        typealias SetPropertyFn = @convention(c) (CFTypeRef, CFString, CFTypeRef) -> UInt8
+        typealias CopyServicesFn = @convention(c) (CFTypeRef) -> Unmanaged<CFArray>?
+        typealias ServiceCopyPropertyFn = @convention(c) (CFTypeRef, CFString) -> Unmanaged<CFTypeRef>?
+
+        let createSimpleClient: CreateSimpleClientFn
+        let copyProperty: CopyPropertyFn
+        let setProperty: SetPropertyFn
+        let copyServices: CopyServicesFn?
+        let serviceCopyProperty: ServiceCopyPropertyFn?
+
+        static let shared: EventSystemClientAPI? = {
+            // `RTLD_DEFAULT` is `((void *) -2)` in `<dlfcn.h>` (a C pointer-cast macro
+            // not imported directly into Swift).
+            let rtldDefault = UnsafeMutableRawPointer(bitPattern: -2)
+            guard let createSym = dlsym(rtldDefault, "IOHIDEventSystemClientCreateSimpleClient"),
+                  let copySym = dlsym(rtldDefault, "IOHIDEventSystemClientCopyProperty"),
+                  let setSym = dlsym(rtldDefault, "IOHIDEventSystemClientSetProperty")
+            else { return nil }
+            let servicesSym = dlsym(rtldDefault, "IOHIDEventSystemClientCopyServices")
+            let serviceCopySym = dlsym(rtldDefault, "IOHIDServiceClientCopyProperty")
+            return EventSystemClientAPI(
+                createSimpleClient: unsafeBitCast(createSym, to: CreateSimpleClientFn.self),
+                copyProperty: unsafeBitCast(copySym, to: CopyPropertyFn.self),
+                setProperty: unsafeBitCast(setSym, to: SetPropertyFn.self),
+                copyServices: servicesSym.map { unsafeBitCast($0, to: CopyServicesFn.self) },
+                serviceCopyProperty: serviceCopySym.map {
+                    unsafeBitCast($0, to: ServiceCopyPropertyFn.self)
+                }
+            )
+        }()
     }
 
     // MARK: - Apply / restore
@@ -91,26 +134,37 @@ enum HIDRemapper {
         guard captureBaseline() else {
             // Writing our one entry over a list we could not read would delete every
             // mapping some other tool had set, with no record of what they were.
-            log.error("hidutil --get failed; not applying over an unread UserKeyMapping")
+            log.error("UserKeyMapping read failed; not applying over an unread baseline")
             // Nothing else would bring the mapping up until the next wake or plug-in.
-            // Bounded, so a `hidutil` that is simply gone is not asked forever.
+            // Bounded, so an unavailable HID service is not polled forever.
             if baselineReadRetries < 5 {
                 baselineReadRetries += 1
-                scheduleReapply(delay: 2)
+                scheduleReapplyOnQueue(delay: 2, force: true)
             }
             return false
         }
         baselineReadRetries = 0
-        let entries = foreignMappings + [Mapping(src: capsLockUsage, dst: currentDestination)]
-        guard write(entries) else {
-            log.error("hidutil --set failed")
+        let destination = currentDestination
+        let entries = foreignMappings + [Mapping(src: capsLockUsage, dst: destination)]
+        let ok: Bool
+        if writeInProcess(entries) {
+            if isApplied(for: destination) {
+                ok = true
+            } else {
+                log.warning("in-process UserKeyMapping write did not verify; falling back to hidutil")
+                ok = writeViaHIDUtil(entries) && isApplied(for: destination)
+            }
+        } else {
+            ok = writeViaHIDUtil(entries) && isApplied(for: destination)
+        }
+        mappingActive.withLock { $0 = ok }
+        guard ok else {
+            log.error("UserKeyMapping write failed")
             return false
         }
-        let ok = isApplied()
-        mappingActive.withLock { $0 = ok }
-        log.info("caps lock -> \(keyName(currentDestination), privacy: .public) mapping applied: \(ok, privacy: .public)")
-        if ok { clearCapsLockLatch() }
-        return ok
+        log.info("caps lock -> \(keyName(destination), privacy: .public) mapping applied: \(ok, privacy: .public)")
+        if destination == triggerUsage { clearCapsLockLatch() }
+        return true
     }
 
     /// Turns the caps lock *latch* off if it happens to be on as we take the key over.
@@ -149,7 +203,7 @@ enum HIDRemapper {
     ///
     /// Synchronous on purpose: this is the last thing that runs before the process exits,
     /// and a `queue.async` would be thrown away with the process. It is also the one place
-    /// that must not block forever, because a wedged `hidutil` would then hang the quit
+    /// that must not block forever, because a wedged HID call would then hang the quit
     /// and leave Caps Lock remapped anyway — hence the bounded wait and the last-resort
     /// write on this thread.
     ///
@@ -175,15 +229,16 @@ enum HIDRemapper {
 
         let finished = DispatchSemaphore(value: 0)
         queue.async {
-            reapplyWorkItem?.cancel()
-            reapplyWorkItem = nil
+            reapplyTimer?.cancel()
+            reapplyTimer = nil
+            reapplyForce = false
             restoreOnQueue()
             finished.signal()
         }
 
         guard finished.wait(timeout: .now() + 2) == .timedOut else { return }
         // The queued write may still be in flight, but the two writes have identical
-        // content, and an unrestored Caps Lock is worse than a duplicate `hidutil` call.
+        // content, and an unrestored Caps Lock is worse than a duplicate write.
         log.error("hid queue did not drain within 2s; restoring on the calling thread")
         writeBaseline(snapshot, source: "timeout fallback")
     }
@@ -206,7 +261,11 @@ enum HIDRemapper {
     }
 
     static func isApplied() -> Bool {
-        (currentMappings() ?? []).contains { $0.src == capsLockUsage && $0.dst == currentDestination }
+        isApplied(for: currentDestination)
+    }
+
+    private static func isApplied(for destination: UInt64) -> Bool {
+        (currentMappings() ?? []).contains { $0.src == capsLockUsage && $0.dst == destination }
     }
 
     // MARK: - Recording window
@@ -222,6 +281,14 @@ enum HIDRemapper {
     /// trigger key the window exists to hide from it.
     private static let recordingWindow = OSAllocatedUnfairLock(initialState: false)
     static var isRecordingWindowOpen: Bool { recordingWindow.withLock { $0 } }
+
+    private static let recordingWindowEndsAt = OSAllocatedUnfairLock<Date?>(initialState: nil)
+
+    /// Whole seconds remaining in an active F18 recording window, or 0 when closed.
+    static var recordingWindowRemainingSeconds: Int {
+        guard let endsAt = recordingWindowEndsAt.withLock({ $0 }) else { return 0 }
+        return max(0, Int(ceil(endsAt.timeIntervalSinceNow)))
+    }
 
     /// Main-thread-only, like every other timer in this file.
     private static var recordingEnd: DispatchWorkItem?
@@ -244,17 +311,20 @@ enum HIDRemapper {
     static func beginRecordingWindow(seconds: TimeInterval) {
         dispatchPrecondition(condition: .onQueue(.main))
         recordingEnd?.cancel()
+        let duration = max(0, seconds)
+        recordingWindowEndsAt.withLock { $0 = Date().addingTimeInterval(duration) }
         recordingWindow.withLock { $0 = true }
         applyAsync()
-        log.info("recording window open: caps lock is F18 for \(Int(seconds))s")
+        log.info("recording window open: caps lock is F18 for \(Int(duration))s")
 
         let item = DispatchWorkItem { endRecordingWindow() }
         recordingEnd = item
-        DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: item)
+        DispatchQueue.main.asyncAfter(deadline: .now() + duration, execute: item)
     }
 
     static func endRecordingWindow() {
         dispatchPrecondition(condition: .onQueue(.main))
+        recordingWindowEndsAt.withLock { $0 = nil }
         // Tested and cleared in one critical section: the timer firing and the settings
         // window closing the recorder are two callers for the same close, and both
         // getting past a separate guard would post two redundant `apply()` runs.
@@ -293,16 +363,38 @@ enum HIDRemapper {
         return true
     }
 
-    /// Reapply when a keyboard is plugged in or the machine wakes. Debounced, because
-    /// a single device attachment fires several matching notifications.
+    /// Reapply when a keyboard is plugged in or the machine wakes. Debounced with a
+    /// coalesced timer, because a single device attachment fires several notifications.
     static func scheduleReapply(delay: TimeInterval = 0.5) {
         queue.async {
-            guard !isShuttingDown else { return }
-            reapplyWorkItem?.cancel()
-            let item = DispatchWorkItem { _ = apply() }
-            reapplyWorkItem = item
-            queue.asyncAfter(deadline: .now() + delay, execute: item)
+            scheduleReapplyOnQueue(delay: delay, force: true)
         }
+    }
+
+    private static func scheduleReapplyOnQueue(delay: TimeInterval = 0.5, force: Bool) {
+        dispatchPrecondition(condition: .onQueue(queue))
+        guard !isShuttingDown else { return }
+        if force { reapplyForce = true }
+        reapplyTimer?.cancel()
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(
+            deadline: .now() + .milliseconds(max(0, Int(delay * 1000))),
+            leeway: .milliseconds(200)
+        )
+        timer.setEventHandler {
+            reapplyTimer?.cancel()
+            reapplyTimer = nil
+            guard !isShuttingDown else { return }
+            let shouldForce = reapplyForce
+            reapplyForce = false
+            if !shouldForce, isApplied() {
+                log.info("keyboard detached but Caps Lock mapping is still intact; skipping reapply")
+                return
+            }
+            _ = apply()
+        }
+        reapplyTimer = timer
+        timer.resume()
     }
 
     // MARK: - Device attachment
@@ -310,25 +402,67 @@ enum HIDRemapper {
     static func startWatchingDevices() {
         guard notifyPort == nil, let port = IONotificationPortCreate(kIOMainPortDefault) else { return }
         notifyPort = port
-        IONotificationPortSetDispatchQueue(port, DispatchQueue.main)
+        // Deliver peripheral notifications directly on our utility queue so mice,
+        // headsets, sensors, or even keyboards never wake the main thread.
+        IONotificationPortSetDispatchQueue(port, queue)
 
-        let callback: IOServiceMatchingCallback = { _, iterator in
-            var sawDevice = false
+        let matchCallback: IOServiceMatchingCallback = { _, iterator in
+            var sawKeyboard = false
             var obj = IOIteratorNext(iterator)
             while obj != 0 {
-                sawDevice = true
+                if !sawKeyboard, HIDRemapper.isKeyboardService(obj) {
+                    sawKeyboard = true
+                }
                 IOObjectRelease(obj)
                 obj = IOIteratorNext(iterator)
             }
-            if sawDevice { HIDRemapper.scheduleReapply() }
+            if sawKeyboard { HIDRemapper.scheduleReapplyOnQueue(force: true) }
         }
 
-        // Detachment is watched too: a keyboard reattaching after a drop-out may come
-        // back without the mapping, and both notifications route through the same
-        // debounced reapply. (Physical key state is `PhysicalTriggerMonitor`'s concern.)
-        armNotification(port, kIOFirstMatchNotification, callback, &matchIterator)
-        armNotification(port, kIOTerminatedNotification, callback, &terminateIterator)
-        log.info("watching for HID device attachment and removal")
+        let terminateCallback: IOServiceMatchingCallback = { _, iterator in
+            var sawKeyboard = false
+            var obj = IOIteratorNext(iterator)
+            while obj != 0 {
+                if !sawKeyboard, HIDRemapper.isKeyboardService(obj) {
+                    sawKeyboard = true
+                }
+                IOObjectRelease(obj)
+                obj = IOIteratorNext(iterator)
+            }
+            // Detachment only needs a reapply if the mapping actually disappeared.
+            if sawKeyboard { HIDRemapper.scheduleReapplyOnQueue(force: false) }
+        }
+
+        // Only keyboard attachments and removals trigger work; mice, AirPods, ambient
+        // light sensors, and USB audio devices are drained and ignored.
+        armNotification(port, kIOFirstMatchNotification, matchCallback, &matchIterator)
+        armNotification(port, kIOTerminatedNotification, terminateCallback, &terminateIterator)
+        log.info("watching for keyboard HID attachment and removal on utility queue")
+    }
+
+    private static func isKeyboardService(_ service: io_service_t) -> Bool {
+        if let page = IORegistryEntryCreateCFProperty(
+            service, kIOHIDPrimaryUsagePageKey as CFString, kCFAllocatorDefault, 0
+        )?.takeRetainedValue() as? NSNumber,
+           let usage = IORegistryEntryCreateCFProperty(
+            service, kIOHIDPrimaryUsageKey as CFString, kCFAllocatorDefault, 0
+        )?.takeRetainedValue() as? NSNumber,
+           page.intValue == 1, usage.intValue == 6 {
+            return true
+        }
+
+        if let pairs = IORegistryEntryCreateCFProperty(
+            service, kIOHIDDeviceUsagePairsKey as CFString, kCFAllocatorDefault, 0
+        )?.takeRetainedValue() as? [[String: Any]] {
+            for pair in pairs {
+                let page = (pair[kIOHIDDeviceUsagePageKey] as? NSNumber)?.intValue
+                    ?? (pair[kIOHIDElementUsagePageKey] as? NSNumber)?.intValue
+                let usage = (pair[kIOHIDDeviceUsageKey] as? NSNumber)?.intValue
+                    ?? (pair[kIOHIDElementUsageKey] as? NSNumber)?.intValue
+                if page == 1, usage == 6 { return true }
+            }
+        }
+        return false
     }
 
     private static func armNotification(
@@ -352,32 +486,115 @@ enum HIDRemapper {
         }
     }
 
-    // MARK: - hidutil
+    // MARK: - UserKeyMapping I/O (in-process IOKit + hidutil fallback)
 
     private static func write(_ mappings: [Mapping]) -> Bool {
+        if writeInProcess(mappings) { return true }
+        return writeViaHIDUtil(mappings)
+    }
+
+    private static func writeInProcess(_ mappings: [Mapping]) -> Bool {
+        guard let api = EventSystemClientAPI.shared,
+              let client = api.createSimpleClient(kCFAllocatorDefault)?.takeRetainedValue()
+        else { return false }
+        let payload: [[String: NSNumber]] = mappings.map {
+            [
+                kIOHIDKeyboardModifierMappingSrcKey: NSNumber(value: $0.src),
+                kIOHIDKeyboardModifierMappingDstKey: NSNumber(value: $0.dst),
+            ]
+        }
+        return api.setProperty(client, userKeyMappingKey, payload as CFArray) != 0
+    }
+
+    private static func appendMappings(
+        from raw: CFTypeRef,
+        into result: inout [Mapping],
+        seen: inout Set<Mapping>
+    ) -> Bool {
+        guard let array = raw as? [[String: Any]] else { return false }
+        for dict in array {
+            guard let src = (dict[kIOHIDKeyboardModifierMappingSrcKey] as? NSNumber)?.uint64Value,
+                  let dst = (dict[kIOHIDKeyboardModifierMappingDstKey] as? NSNumber)?.uint64Value
+            else { continue }
+            let mapping = Mapping(src: src, dst: dst)
+            if seen.insert(mapping).inserted {
+                result.append(mapping)
+            }
+        }
+        return true
+    }
+
+    private static func readInProcess() -> [Mapping]? {
+        guard let api = EventSystemClientAPI.shared,
+              let copyServices = api.copyServices,
+              let serviceCopyProperty = api.serviceCopyProperty,
+              let client = api.createSimpleClient(kCFAllocatorDefault)?.takeRetainedValue(),
+              let services = copyServices(client)?.takeRetainedValue()
+        else { return nil }
+
+        var seen = Set<Mapping>()
+        var result: [Mapping] = []
+
+        if let raw = api.copyProperty(client, userKeyMappingKey)?.takeRetainedValue() {
+            guard appendMappings(from: raw, into: &result, seen: &seen) else { return nil }
+        }
+        for service in services as [AnyObject] {
+            if let raw = serviceCopyProperty(service, userKeyMappingKey)?.takeRetainedValue() {
+                guard appendMappings(from: raw, into: &result, seen: &seen) else { return nil }
+            }
+        }
+        return result
+    }
+
+    /// `nil` when neither IOKit nor `hidutil` could be asked — which is not the same
+    /// answer as "none".
+    private static func currentMappings() -> [Mapping]? {
+        if let mappings = readInProcess() { return mappings }
+        return currentMappingsViaHIDUtil()
+    }
+
+    // MARK: - hidutil fallback
+
+    private static let srcFieldRegex = try! NSRegularExpression(
+        pattern: "HIDKeyboardModifierMappingSrc\\s*=\\s*(0[xX][0-9a-fA-F]+|[0-9]+)"
+    )
+    private static let dstFieldRegex = try! NSRegularExpression(
+        pattern: "HIDKeyboardModifierMappingDst\\s*=\\s*(0[xX][0-9a-fA-F]+|[0-9]+)"
+    )
+
+    private static func writeViaHIDUtil(_ mappings: [Mapping]) -> Bool {
         let json = "{\"UserKeyMapping\":[\(mappings.map(\.json).joined(separator: ","))]}"
         return runHIDUtil(["property", "--set", json]) != nil
     }
 
-    /// `nil` when `hidutil` could not be asked — which is not the same answer as "none".
-    private static func currentMappings() -> [Mapping]? {
+    private static func currentMappingsViaHIDUtil() -> [Mapping]? {
         guard let output = runHIDUtil(["property", "--get", "UserKeyMapping"]) else { return nil }
         // hidutil prints a CoreFoundation description: one brace-delimited dictionary
-        // per mapping, values either decimal or hex depending on the OS build.
-        return output.components(separatedBy: "}").compactMap { chunk in
-            guard let src = field("HIDKeyboardModifierMappingSrc", in: chunk),
-                  let dst = field("HIDKeyboardModifierMappingDst", in: chunk)
-            else { return nil }
-            return Mapping(src: src, dst: dst)
+        // per mapping (often repeated per HID service), values either decimal or hex.
+        var seen = Set<Mapping>()
+        var result: [Mapping] = []
+        for chunk in output.components(separatedBy: "}") {
+            guard let src = parseField(using: srcFieldRegex, in: chunk),
+                  let dst = parseField(using: dstFieldRegex, in: chunk)
+            else { continue }
+            let mapping = Mapping(src: src, dst: dst)
+            if seen.insert(mapping).inserted {
+                result.append(mapping)
+            }
         }
+        return result
     }
 
-    private static func field(_ name: String, in text: String) -> UInt64? {
-        guard let range = text.range(of: "\(name)\\s*=\\s*(0[xX][0-9a-fA-F]+|[0-9]+)",
-                                     options: .regularExpression)
+    private static func parseField(using regex: NSRegularExpression, in text: String) -> UInt64? {
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        guard let match = regex.firstMatch(in: text, range: range),
+              match.numberOfRanges > 1,
+              let valueRange = Range(match.range(at: 1), in: text)
         else { return nil }
-        let raw = text[range].split(separator: "=").last?.trimmingCharacters(in: .whitespaces) ?? ""
-        if raw.lowercased().hasPrefix("0x") { return UInt64(raw.dropFirst(2), radix: 16) }
+        let raw = text[valueRange]
+        if raw.hasPrefix("0x") || raw.hasPrefix("0X") {
+            return UInt64(raw.dropFirst(2), radix: 16)
+        }
         return UInt64(raw)
     }
 

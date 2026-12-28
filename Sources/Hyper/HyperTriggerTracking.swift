@@ -27,10 +27,16 @@ struct TriggerEchoLedger {
     /// already been released, which is exactly when treating it as a fresh press used to
     /// fire the tap action a second time and open a phantom hold.
     mutating func recordHardwareDown(at time: TimeInterval, handled: Bool) {
+        if !downs.isEmpty, downs.count >= 8 || time - downs[0].time > Self.expiry {
+            downs.removeAll { time - $0.time > Self.expiry }
+        }
         downs.append(Down(time: time, handled: handled))
     }
 
     mutating func recordHardwareUp(at time: TimeInterval) {
+        if !ups.isEmpty, ups.count >= 8 || time - ups[0] > Self.expiry {
+            ups.removeAll { time - $0 > Self.expiry }
+        }
         ups.append(time)
     }
 
@@ -49,8 +55,8 @@ struct TriggerEchoLedger {
     }
 
     mutating func clear() {
-        downs.removeAll()
-        ups.removeAll()
+        downs.removeAll(keepingCapacity: true)
+        ups.removeAll(keepingCapacity: true)
     }
 
     private static func consume(_ entries: inout [TimeInterval], at time: TimeInterval) -> Bool {
