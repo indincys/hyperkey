@@ -1,3 +1,4 @@
+import Compression
 import CryptoKit
 import Foundation
 import os
@@ -108,16 +109,15 @@ final class ClipSearchCancellationToken: @unchecked Sendable {
     var isCancelled: Bool { lock.withLock { value } }
 }
 
-/// A compact, versioned inverted index split by a stable UUID slot. Each segment is an
+/// A compact, versioned accelerator split by a stable UUID slot. Each segment is an
 /// independent recovery and persistence unit: an edit rewrites one small authenticated
 /// file, and damage to that file never makes a record or another segment disappear.
 struct ClipSearchIndex: Sendable {
-    static let formatVersion = 5
+    static let formatVersion = 6
     static let segmentCount = 16
     static let maximumTokensPerDocument = 2_048
     static let maximumTokenLength = 128
     static let maximumResidentBytes = 256 * 1024 * 1024
-    static let maximumBuildBatchDocuments = 64
     // Three-grams retain typo recall; five-grams stop high-cardinality identifiers whose
     // individual trigrams all occur elsewhere from becoming false candidates. Both are
     // strict q-gram lower-bound filters, so the second layer never weakens the verifier.
@@ -125,12 +125,11 @@ struct ClipSearchIndex: Sendable {
     private static let gram3FilterByteCount = 4 * 1024
     private static let gram5FilterByteCount = 8 * 1024
     static let gramFilterByteCount = gram3FilterByteCount + gram5FilterByteCount
-    /// Conservative live-allocation charge for a unique Swift Dictionary bucket, token
-    /// String, posting Array and UUID relationship. High-cardinality measurements showed
-    /// the old 160-byte paper estimate retained 5–7x more physical memory than charged.
-    /// Postings are only an acceleration layer; the q-gram/verifier path stays complete
-    /// when this budget admits fewer of them.
-    static let minimumPostingBytes = 2_048
+    private static let segmentMagic: (UInt8, UInt8, UInt8, UInt8) = (0x48, 0x59, 0x53, 0x49) // "HYSI"
+    private static let segmentHeaderBytes = 24
+    private static let segmentTrailerBytes = 8
+    private static let maximumEncodedSegmentBytes = 64 * 1024 * 1024
+    private static let maximumDocumentsPerSegment = 20_000
 
     /// Conservative per-entry charges for the runtime structures that hold the index
     /// together. Deliberately larger than the bare value widths: Swift's Dictionary and
@@ -161,25 +160,32 @@ struct ClipSearchIndex: Sendable {
         case budgetExceeded
     }
 
-    struct Document: Codable, Equatable, Sendable {
+    struct Document: Equatable, Sendable {
         var recordDigest: String
         var entryDigest: String
-        var tokens: [String]
+        /// SHA-256 hex digest of raw `entry.text`, persisted so warm/cold launches can
+        /// reuse `pinyin` and `initials` without calling ICU `CFStringTransform`.
+        var textDigest: String = ""
+        var pinyin: String = ""
+        var initials: String = ""
         var overflowed: Bool
         /// Includes the external `searchIndex` dictionary/key and all three String
         /// values. Persisting the charge makes a restored segment obey the same budget.
         var bodyResidentBytes: Int
-        /// Fixed-size character 3-gram Bloom layer over every token, including tokens
-        /// beyond `maximumTokensPerDocument`. False positives are allowed; false
-        /// negatives are not. This keeps overflow rows out of the 32KiB verifier scan.
-        var gramFilter: Data
+        /// Fixed-size character 3-gram + 5-gram Bloom layer. Empty once packed into
+        /// `GramTable` or `Segment.packedFilters`.
+        var gramFilter: Data = Data()
     }
 
-    struct Segment: Codable, Equatable, Sendable {
+    struct Segment: Equatable, Sendable {
         var version = ClipSearchIndex.formatVersion
         var slot: Int
         var documents: [UUID: Document]
-        var postings: [String: [UUID]]
+        /// Optional contiguous packed filter storage populated by `decodeSegment` so
+        /// cold restore installs directly into `GramTable` without per-document `Data`
+        /// heap allocations.
+        var packedFilterIDs: [UUID] = []
+        var packedFilters: Data = Data()
 
         var documentCount: Int { documents.count }
 
@@ -198,7 +204,7 @@ struct ClipSearchIndex: Sendable {
     /// splicing the packed bytes. Locating a filter used to be a linear `firstIndex(of:)`
     /// over the slot's ids and removing one moved every later filter down by 12KiB — an
     /// O(segment) memmove for a single deleted row. Both are now O(1), and the stale
-    /// bytes are reclaimed in one pass when a quarter of the table is tombstoned.
+    /// bytes are reclaimed in one pass when a tenth of the table is tombstoned.
     private struct GramTable: Sendable {
         /// One entry per packed slot. `nil` marks a tombstone whose bytes are stale and
         /// which every reader skips.
@@ -268,12 +274,6 @@ struct ClipSearchIndex: Sendable {
         gramTables.values.reduce(0) { $0 + $1.bytes.count }
     }
 
-    var postingCount: Int {
-        segments.values.reduce(0) { total, segment in
-            total + segment.postings.values.reduce(0) { $0 + $1.count }
-        }
-    }
-
     var overflowDocumentCount: Int {
         segments.values.reduce(0) { total, segment in
             total + segment.documents.values.filter(\.overflowed).count
@@ -281,8 +281,7 @@ struct ClipSearchIndex: Sendable {
     }
 
     static func slot(for id: UUID) -> Int {
-        let prefix = id.uuidString.prefix(2)
-        return (Int(prefix, radix: 16) ?? 0) % segmentCount
+        Int(id.uuid.0) % segmentCount
     }
 
     static func build(
@@ -327,11 +326,13 @@ struct ClipSearchIndex: Sendable {
         var preparedSlots: [(Int, Segment, GramTable)] = []
         preparedSlots.reserveCapacity(grouped.count)
         DispatchQueue.concurrentPerform(iterations: grouped.count) { offset in
-            let (slot, slotRecords) = grouped[offset]
-            let prepared = Self.makePackedOverflowSegment(
-                slot: slot, records: slotRecords, entries: entries
-            )
-            resultLock.withLock { preparedSlots.append((slot, prepared.0, prepared.1)) }
+            autoreleasepool {
+                let (slot, slotRecords) = grouped[offset]
+                let prepared = Self.makePackedOverflowSegment(
+                    slot: slot, records: slotRecords, entries: entries
+                )
+                resultLock.withLock { preparedSlots.append((slot, prepared.0, prepared.1)) }
+            }
         }
         for (slot, segment, table) in preparedSlots.sorted(by: { $0.0 < $1.0 }) {
             index.segments[slot] = segment
@@ -339,8 +340,6 @@ struct ClipSearchIndex: Sendable {
             index.documentIDs.formUnion(segment.documents.keys)
         }
         index.estimatedResidentBytes += acceptedStructureBytes
-        // Before the postings phase, so what the tables and id set really cost is
-        // subtracted from the budget the postings are then allowed to spend.
         index.refreshGramOverhead()
         index.peakBuildResidentBytes = max(
             index.peakBuildResidentBytes,
@@ -348,96 +347,55 @@ struct ClipSearchIndex: Sendable {
                 for: min(residentLimit, Self.maximumResidentBytes)
             )
         )
-
-        // Upgrade in bounded batches. The per-document tokenizer is capped by its share
-        // of the actual remaining budget, so temporary prepared postings plus the live
-        // index remain under the same ceiling even for a 5,000 × 2,048-unique-token corpus.
-        var start = 0
-        while start < searchable.count {
-            let remaining = index.residentLimit - index.estimatedResidentBytes
-            let worstSinglePosting = minimumPostingBytes + (2 * maximumTokenLength)
-            let temporaryDocumentBytes = 512
-            guard remaining >= worstSinglePosting + temporaryDocumentBytes else { break }
-            let affordableCount = max(
-                1, remaining / (worstSinglePosting + temporaryDocumentBytes)
-            )
-            let count = min(
-                maximumBuildBatchDocuments, affordableCount, searchable.count - start
-            )
-            let batch = Array(searchable[start..<(start + count)])
-            let postingBudgetPerDocument = (remaining - count * temporaryDocumentBytes) / count
-            let resultLock = NSLock()
-            var prepared: [(Int, UUID, Document)] = []
-            prepared.reserveCapacity(batch.count)
-            DispatchQueue.concurrentPerform(iterations: batch.count) { offset in
-                let record = batch[offset]
-                guard let entry = entries[record.id] else { return }
-                let document = makeDocument(
-                    record: record, entry: entry,
-                    maximumPostingBytes: postingBudgetPerDocument,
-                    gramFilter: Data()
-                )
-                resultLock.withLock { prepared.append((offset, record.id, document)) }
-            }
-            let temporaryBytes = prepared.reduce(0) { total, prepared in
-                total + 512 + Self.postingBytes(document: prepared.2)
-            }
-            index.peakBuildResidentBytes = max(
-                index.peakBuildResidentBytes,
-                index.estimatedResidentBytes + temporaryBytes
-            )
-            for (_, id, document) in prepared.sorted(by: { $0.0 < $1.0 })
-                where !document.tokens.isEmpty {
-                index.upgradeDocument(id: id, document: document)
-            }
-            start += count
-        }
         return index
     }
 
-    mutating func upsert(record: ClipRecord, entry: ClipSearchEntry) {
+    mutating func upsert(
+        record: ClipRecord, entry: ClipSearchEntry,
+        precomputedFilter: Data? = nil,
+        precomputedEntryDigest: String? = nil,
+        precomputedTextDigest: String? = nil
+    ) {
         let slot = Self.slot(for: record.id)
-        var segment = segments[slot] ?? Segment(slot: slot, documents: [:], postings: [:])
-        if let previous = segment.documents[record.id] {
+        var segment = segments[slot] ?? Segment(slot: slot, documents: [:])
+        if let previous = segment.documents.removeValue(forKey: record.id) {
             estimatedResidentBytes = max(
                 0, estimatedResidentBytes - Self.estimate(document: previous)
             )
             accountedBodyBytes = max(0, accountedBodyBytes - previous.bodyResidentBytes)
         }
-        Self.remove(record.id, from: &segment)
-        let document = Self.makeDocument(record: record, entry: entry)
-        let filter = document.gramFilter
+        let filter: Data
+        if var precomputed = precomputedFilter, precomputed.count == Self.gramFilterByteCount {
+            if let source = record.sourceName, !source.isEmpty {
+                Self.addGrams(of: source, into: &precomputed)
+            }
+            filter = precomputed
+        } else {
+            filter = Self.makeGramFilter(
+                preview: record.preview, sourceName: record.sourceName, entry: entry
+            )
+        }
+        let document = Document(
+            recordDigest: record.digest,
+            entryDigest: precomputedEntryDigest ?? Self.digest(entry),
+            textDigest: precomputedTextDigest ?? Self.textDigest(entry.text),
+            pinyin: entry.pinyin,
+            initials: entry.initials,
+            overflowed: true,
+            bodyResidentBytes: Self.estimateBody(entry: entry),
+            gramFilter: Data()
+        )
         let addedEstimate = Self.estimate(document: document)
-        var inserted: Document?
         // The incremental slot, offset-map and id-set cost of admitting this document is
         // part of what it will occupy, so it belongs in the decision, not only in the
         // reconciliation afterwards.
         let structuralOverhead = Self.perDocumentOverheadBytes
-        if estimatedResidentBytes + addedEstimate + structuralOverhead > residentLimit {
-            let overflow = Document(
-                recordDigest: record.digest, entryDigest: Self.digest(entry),
-                tokens: [], overflowed: true,
-                bodyResidentBytes: document.bodyResidentBytes,
-                gramFilter: Data()
-            )
-            let overflowEstimate = Self.estimate(document: overflow)
-            if estimatedResidentBytes + overflowEstimate + structuralOverhead <= residentLimit {
-                inserted = overflow
-                estimatedResidentBytes += overflowEstimate
-                accountedBodyBytes += overflow.bodyResidentBytes
-            }
-        } else {
-            var resident = document
-            resident.gramFilter.removeAll(keepingCapacity: false)
-            inserted = resident
-            for token in document.tokens { segment.postings[token, default: []].append(record.id) }
-            estimatedResidentBytes += addedEstimate
-            accountedBodyBytes += document.bodyResidentBytes
-        }
-        if let inserted {
-            segment.documents[record.id] = inserted
+        if estimatedResidentBytes + addedEstimate + structuralOverhead <= residentLimit {
+            segment.documents[record.id] = document
             documentIDs.insert(record.id)
             setGramFilter(filter, for: record.id, slot: slot)
+            estimatedResidentBytes += addedEstimate
+            accountedBodyBytes += document.bodyResidentBytes
         } else {
             documentIDs.remove(record.id)
             removeGramFilter(for: record.id, slot: slot)
@@ -448,44 +406,56 @@ struct ClipSearchIndex: Sendable {
         peakBuildResidentBytes = max(peakBuildResidentBytes, estimatedResidentBytes)
     }
 
-    mutating func remove(_ id: UUID) {
+    @discardableResult
+    mutating func remove(_ id: UUID) -> Bool {
         let slot = Self.slot(for: id)
         // Unconditional, and in this order, so "no filter slot and no cached id outlives
         // its document" is an invariant this function establishes on its own rather than
         // one that only holds on the path where a segment happened to exist.
-        documentIDs.remove(id)
+        var removed = documentIDs.remove(id) != nil
         releaseGramSlot(for: id, slot: slot)
         defer {
             compactGramTableIfNeeded(in: slot)
             refreshGramOverhead()
         }
-        guard var segment = segments[slot] else { return }
-        if let document = segment.documents[id] {
-            estimatedResidentBytes = max(0, estimatedResidentBytes - Self.estimate(document: document))
+        guard var segment = segments[slot] else { return removed }
+        if let document = segment.documents.removeValue(forKey: id) {
+            removed = true
+            estimatedResidentBytes = max(
+                0, estimatedResidentBytes - Self.estimate(document: document)
+            )
             accountedBodyBytes = max(0, accountedBodyBytes - document.bodyResidentBytes)
         }
-        Self.remove(id, from: &segment)
         if segment.documents.isEmpty {
             segments[slot] = nil
         } else {
             segments[slot] = segment
         }
+        return removed
     }
 
     /// Deleting a selection, a retention sweep and an application purge all hand over a
     /// whole set at once. Removing them together touches each affected segment's
-    /// dictionaries once and repacks its filter table at most once.
-    mutating func remove(_ ids: Set<UUID>) {
-        guard !ids.isEmpty else { return }
+    /// dictionaries once and repacks its filter table at most once. Returns only the
+    /// slots that actually had at least one indexed document removed.
+    @discardableResult
+    mutating func remove(_ ids: Set<UUID>) -> Set<Int> {
+        guard !ids.isEmpty else { return [] }
+        var dirtySlots = Set<Int>()
         for (slot, group) in Dictionary(grouping: ids, by: Self.slot(for:)) {
-            // Same invariant as the single-id path, established before anything is
-            // known about whether this slot has a segment at all.
-            documentIDs.subtract(group)
-            for id in group { releaseGramSlot(for: id, slot: slot) }
-            defer { compactGramTableIfNeeded(in: slot) }
-            guard var segment = segments[slot] else { continue }
+            var slotChanged = false
             for id in group {
-                if let document = segment.documents[id] {
+                if documentIDs.remove(id) != nil { slotChanged = true }
+                releaseGramSlot(for: id, slot: slot)
+            }
+            defer { compactGramTableIfNeeded(in: slot) }
+            guard var segment = segments[slot] else {
+                if slotChanged { dirtySlots.insert(slot) }
+                continue
+            }
+            for id in group {
+                if let document = segment.documents.removeValue(forKey: id) {
+                    slotChanged = true
                     estimatedResidentBytes = max(
                         0, estimatedResidentBytes - Self.estimate(document: document)
                     )
@@ -493,12 +463,13 @@ struct ClipSearchIndex: Sendable {
                         0, accountedBodyBytes - document.bodyResidentBytes
                     )
                 }
-                Self.remove(id, from: &segment)
             }
             if segment.documents.isEmpty { segments[slot] = nil }
             else { segments[slot] = segment }
+            if slotChanged { dirtySlots.insert(slot) }
         }
         refreshGramOverhead()
+        return dirtySlots
     }
 
     /// "Nothing here" and "this slot is damaged" are different answers.
@@ -526,7 +497,12 @@ struct ClipSearchIndex: Sendable {
     }
 
     private func materializeSegment(slot: Int) -> SegmentMaterialization {
-        guard var segment = segments[slot] else { return .empty }
+        guard var segment = segments[slot] else {
+            if gramTables[slot] != nil {
+                return .inconsistent(reason: "orphan filter table has no segment")
+            }
+            return .empty
+        }
         guard let table = gramTables[slot] else { return .materialized(segment) }
         guard table.bytes.count == table.ids.count * Self.gramFilterByteCount else {
             return .inconsistent(
@@ -553,7 +529,7 @@ struct ClipSearchIndex: Sendable {
             gramTables[slot] = nil
             return
         }
-        let ids = segment.documents.keys.sorted { $0.uuidString < $1.uuidString }
+        let ids = segment.documents.keys.sorted(by: Self.uuidLessThan)
         var packed = Data()
         packed.reserveCapacity(ids.count * Self.gramFilterByteCount)
         for id in ids {
@@ -662,107 +638,590 @@ struct ClipSearchIndex: Sendable {
             throw Failure.unsupportedVersion(segment.version)
         }
         guard (0..<Self.segmentCount).contains(segment.slot) else { throw Failure.malformed }
-        var estimate = 0
-        for document in segment.documents.values {
-            estimate += Self.estimate(document: document)
-            guard estimate <= residentLimit else { throw Failure.budgetExceeded }
-        }
-        let previous = segments[segment.slot]
-        if let previous {
-            estimatedResidentBytes -= previous.documents.values.reduce(0) {
-                $0 + Self.estimate(document: $1)
-            }
-            accountedBodyBytes -= previous.documents.values.reduce(0) {
-                $0 + $1.bodyResidentBytes
-            }
-        }
-        guard estimatedResidentBytes + estimate <= residentLimit else {
+        guard segment.documents.count <= Self.maximumDocumentsPerSegment else {
             throw Failure.budgetExceeded
         }
-        segments[segment.slot] = segment
-        // Both mutations happen past the last `throw`, so a rejected segment cannot
-        // leave the cached id set describing documents that were never installed.
-        if let previous { documentIDs.subtract(previous.documents.keys) }
-        documentIDs.formUnion(segment.documents.keys)
-        estimatedResidentBytes += estimate
-        accountedBodyBytes += segment.documents.values.reduce(0) {
-            $0 + $1.bodyResidentBytes
+        if segment.packedFilterIDs.isEmpty {
+            guard segment.packedFilters.isEmpty else { throw Failure.malformed }
+        } else {
+            guard segment.packedFilterIDs.count == segment.documents.count,
+                  segment.packedFilters.count == segment.packedFilterIDs.count * Self.gramFilterByteCount,
+                  Set(segment.packedFilterIDs).count == segment.documents.count,
+                  segment.packedFilterIDs.allSatisfy({ segment.documents[$0] != nil })
+            else { throw Failure.malformed }
         }
-        compactFilters(in: segment.slot)
+        var estimate = 0
+        var incomingBody = 0
+        for (id, document) in segment.documents {
+            guard Self.slot(for: id) == segment.slot else { throw Failure.malformed }
+            guard document.bodyResidentBytes >= 0 else { throw Failure.malformed }
+            guard document.bodyResidentBytes <= residentLimit else { throw Failure.budgetExceeded }
+            let (docEstimate, docOverflow) = document.bodyResidentBytes.addingReportingOverflow(
+                Self.estimateStructure(document: document)
+            )
+            guard !docOverflow else { throw Failure.budgetExceeded }
+            let (nextDocSum, sumOverflow) = estimate.addingReportingOverflow(docEstimate)
+            guard !sumOverflow, nextDocSum <= residentLimit else { throw Failure.budgetExceeded }
+            estimate = nextDocSum
+            let (nextBody, bodyOverflow) = incomingBody.addingReportingOverflow(
+                document.bodyResidentBytes
+            )
+            guard !bodyOverflow else { throw Failure.budgetExceeded }
+            incomingBody = nextBody
+        }
+        let previous = segments[segment.slot]
+        let previousEstimate = previous?.documents.values.reduce(0) {
+            $0 + Self.estimate(document: $1)
+        } ?? 0
+        let previousBody = previous?.documents.values.reduce(0) {
+            $0 + $1.bodyResidentBytes
+        } ?? 0
+        let previousLiveCount = previous?.documents.count ?? 0
+        let overheadDelta = (segment.documents.count - previousLiveCount)
+            * Self.perDocumentOverheadBytes
+        let baseEstimated = max(0, estimatedResidentBytes - previousEstimate)
+        let (nextEstimated, nextOverflow) = baseEstimated.addingReportingOverflow(estimate)
+        guard !nextOverflow else { throw Failure.budgetExceeded }
+        let (projectedResident, projectedOverflow) = nextEstimated
+            .addingReportingOverflow(overheadDelta)
+        guard !projectedOverflow, projectedResident <= residentLimit else {
+            throw Failure.budgetExceeded
+        }
+        // All mutations happen past the last `throw`, so a rejected segment cannot
+        // leave the cached id set or accounting counters out of sync.
+        var stored = segment
+        let packedIDs = stored.packedFilterIDs
+        let packedBytes = stored.packedFilters
+        stored.packedFilterIDs = []
+        stored.packedFilters = Data()
+        segments[segment.slot] = stored
+        if let previous { documentIDs.subtract(previous.documents.keys) }
+        documentIDs.formUnion(stored.documents.keys)
+        estimatedResidentBytes = nextEstimated
+        accountedBodyBytes = max(0, accountedBodyBytes - previousBody) + incomingBody
+        if !packedIDs.isEmpty {
+            gramTables[segment.slot] = GramTable(ids: packedIDs, bytes: packedBytes)
+        } else if stored.documents.isEmpty {
+            gramTables[segment.slot] = nil
+        } else {
+            compactFilters(in: segment.slot)
+        }
         refreshGramOverhead()
         peakBuildResidentBytes = max(peakBuildResidentBytes, estimatedResidentBytes)
     }
 
-    /// Throws rather than substituting an empty segment when the slot is damaged.
-    ///
-    /// The caller's own error path skips the write, which leaves whatever is already on
-    /// disk intact. Persisting a well-formed empty segment for an occupied slot would be
-    /// indistinguishable from a legitimate deletion and would survive every integrity
-    /// check the restore path applies.
+    /// Encodes directly from `gramTables[slot]` without materializing 12KiB per-document
+    /// `Data` copies. Throws rather than substituting an empty segment when the slot is
+    /// inconsistent so callers skip the write and preserve what is already on disk.
     func encodedSegment(slot: Int) throws -> Data {
-        switch materializeSegment(slot: slot) {
-        case .empty:
-            return try Self.encodedSegment(
-                Segment(slot: slot, documents: [:], postings: [:])
+        guard let segment = segments[slot] else {
+            if gramTables[slot] != nil {
+                Self.log.error(
+                    "refusing to persist slot \(slot, privacy: .public): orphan filter table has no segment"
+                )
+                throw Failure.malformed
+            }
+            return try Self.encodeBinarySegment(
+                version: Self.formatVersion, slot: slot, documents: [:],
+                packedFilterSource: nil
             )
-        case .materialized(let segment):
-            return try Self.encodedSegment(segment)
-        case .inconsistent(let reason):
-            Self.log.error(
-                "refusing to persist slot \(slot, privacy: .public): \(reason, privacy: .public)"
-            )
-            throw Failure.malformed
         }
+        if let table = gramTables[slot] {
+            guard table.bytes.count == table.ids.count * Self.gramFilterByteCount,
+                  table.liveCount == segment.documents.count
+            else {
+                Self.log.error(
+                    "refusing to persist slot \(slot, privacy: .public): filter table size mismatch"
+                )
+                throw Failure.malformed
+            }
+            for (offset, entry) in table.ids.enumerated() {
+                guard let id = entry else { continue }
+                guard segment.documents[id] != nil, table.offsets[id] == offset else {
+                    Self.log.error(
+                        "refusing to persist slot \(slot, privacy: .public): filter slot \(offset) disagrees with documents"
+                    )
+                    throw Failure.malformed
+                }
+            }
+            return try Self.encodeBinarySegment(
+                version: segment.version, slot: slot, documents: segment.documents,
+                packedFilterSource: (offsets: table.offsets, bytes: table.bytes)
+            )
+        }
+        if segment.documents.isEmpty {
+            return try Self.encodeBinarySegment(
+                version: segment.version, slot: slot, documents: [:],
+                packedFilterSource: nil
+            )
+        }
+        return try Self.encodeBinarySegment(
+            version: segment.version, slot: slot, documents: segment.documents,
+            packedFilterSource: nil
+        )
     }
 
     static func encodedSegment(_ segment: Segment) throws -> Data {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
-        return try encoder.encode(segment)
+        if segment.packedFilterIDs.isEmpty {
+            guard segment.packedFilters.isEmpty else { throw Failure.malformed }
+        } else {
+            guard segment.packedFilterIDs.count == segment.documents.count,
+                  segment.packedFilters.count == segment.packedFilterIDs.count * gramFilterByteCount
+            else { throw Failure.malformed }
+            var offsets: [UUID: Int] = [:]
+            offsets.reserveCapacity(segment.packedFilterIDs.count)
+            for (offset, id) in segment.packedFilterIDs.enumerated() {
+                guard segment.documents[id] != nil, offsets[id] == nil else {
+                    throw Failure.malformed
+                }
+                offsets[id] = offset
+            }
+            return try encodeBinarySegment(
+                version: segment.version, slot: segment.slot, documents: segment.documents,
+                packedFilterSource: (offsets: offsets, bytes: segment.packedFilters)
+            )
+        }
+        return try encodeBinarySegment(
+            version: segment.version, slot: segment.slot, documents: segment.documents,
+            packedFilterSource: nil
+        )
+    }
+
+    private static func encodeBinarySegment(
+        version: Int, slot: Int, documents: [UUID: Document],
+        packedFilterSource: (offsets: [UUID: Int], bytes: Data)?
+    ) throws -> Data {
+        guard version >= 0, version <= Int(UInt32.max),
+              slot >= 0, slot <= Int(UInt32.max)
+        else { throw Failure.malformed }
+        guard documents.count <= maximumDocumentsPerSegment else {
+            throw Failure.budgetExceeded
+        }
+
+        let sortedIDs = documents.keys.sorted(by: uuidLessThan)
+        var uncompressed = Data()
+        if !sortedIDs.isEmpty {
+            let estimatedDocSize = 16 + 2 + 64 + 2 + 64 + 2 + 64 + 4 + 4 + 1 + 8 + 4 + gramFilterByteCount
+            uncompressed.reserveCapacity(sortedIDs.count * estimatedDocSize)
+            func writeDoc(
+                _ id: UUID, _ document: Document, _ filterPtr: UnsafeRawBufferPointer,
+                into buffer: inout Data
+            ) throws {
+                let recordDigestCount = document.recordDigest.utf8.count
+                let entryDigestCount = document.entryDigest.utf8.count
+                let textDigestCount = document.textDigest.utf8.count
+                let pinyinCount = document.pinyin.utf8.count
+                let initialsCount = document.initials.utf8.count
+                guard recordDigestCount > 0, recordDigestCount <= Int(UInt16.max),
+                      entryDigestCount == 64,
+                      textDigestCount == 0 || textDigestCount == 64,
+                      pinyinCount <= ClipSearch.maxTextLength,
+                      initialsCount <= ClipSearch.maxTextLength,
+                      document.bodyResidentBytes >= 0,
+                      filterPtr.count == gramFilterByteCount
+                else { throw Failure.malformed }
+                var rawUUID = id.uuid
+                withUnsafeBytes(of: &rawUUID) { buffer.append(contentsOf: $0) }
+                appendLE(UInt16(recordDigestCount), to: &buffer)
+                appendUTF8(document.recordDigest, to: &buffer)
+                appendLE(UInt16(entryDigestCount), to: &buffer)
+                appendUTF8(document.entryDigest, to: &buffer)
+                appendLE(UInt16(textDigestCount), to: &buffer)
+                appendUTF8(document.textDigest, to: &buffer)
+                appendLE(UInt32(pinyinCount), to: &buffer)
+                appendUTF8(document.pinyin, to: &buffer)
+                appendLE(UInt32(initialsCount), to: &buffer)
+                appendUTF8(document.initials, to: &buffer)
+                buffer.append(document.overflowed ? 1 : 0)
+                appendLE(UInt64(document.bodyResidentBytes), to: &buffer)
+                appendLE(UInt32(gramFilterByteCount), to: &buffer)
+                if let base = filterPtr.baseAddress {
+                    buffer.append(base.assumingMemoryBound(to: UInt8.self), count: filterPtr.count)
+                }
+            }
+
+            if let packed = packedFilterSource {
+                try packed.bytes.withUnsafeBytes { rawBuffer in
+                    guard let base = rawBuffer.baseAddress else { throw Failure.malformed }
+                    for id in sortedIDs {
+                        guard let document = documents[id],
+                              let offset = packed.offsets[id]
+                        else { throw Failure.malformed }
+                        let start = offset * gramFilterByteCount
+                        guard start + gramFilterByteCount <= rawBuffer.count else {
+                            throw Failure.malformed
+                        }
+                        let slice = UnsafeRawBufferPointer(
+                            start: base.advanced(by: start), count: gramFilterByteCount
+                        )
+                        try writeDoc(id, document, slice, into: &uncompressed)
+                    }
+                }
+            } else {
+                for id in sortedIDs {
+                    guard let document = documents[id],
+                          document.gramFilter.count == gramFilterByteCount
+                    else { throw Failure.malformed }
+                    try document.gramFilter.withUnsafeBytes { slice in
+                        try writeDoc(id, document, slice, into: &uncompressed)
+                    }
+                }
+            }
+        }
+        guard uncompressed.count <= maximumEncodedSegmentBytes else {
+            throw Failure.budgetExceeded
+        }
+
+        var flags: UInt32 = 0
+        var compressedPayload: Data?
+        if !uncompressed.isEmpty {
+            var dest = Data(count: uncompressed.count)
+            let compressedSize = uncompressed.withUnsafeBytes { srcRaw -> Int in
+                dest.withUnsafeMutableBytes { dstRaw -> Int in
+                    guard let srcPtr = srcRaw.bindMemory(to: UInt8.self).baseAddress,
+                          let dstPtr = dstRaw.bindMemory(to: UInt8.self).baseAddress
+                    else { return 0 }
+                    return compression_encode_buffer(
+                        dstPtr, dstRaw.count, srcPtr, srcRaw.count, nil, COMPRESSION_LZFSE
+                    )
+                }
+            }
+            if compressedSize > 0, compressedSize < uncompressed.count {
+                dest.count = compressedSize
+                compressedPayload = dest
+                flags = 1
+            }
+        }
+
+        let payload = compressedPayload ?? uncompressed
+        var output = Data()
+        output.reserveCapacity(segmentHeaderBytes + payload.count + segmentTrailerBytes)
+        output.append(contentsOf: [segmentMagic.0, segmentMagic.1, segmentMagic.2, segmentMagic.3])
+        appendLE(UInt32(version), to: &output)
+        appendLE(UInt32(slot), to: &output)
+        appendLE(UInt32(sortedIDs.count), to: &output)
+        appendLE(UInt32(uncompressed.count), to: &output)
+        appendLE(flags, to: &output)
+        output.append(payload)
+        let checksum = SHA256.hash(data: output)
+        checksum.withUnsafeBytes { raw in
+            if let base = raw.baseAddress {
+                output.append(base.assumingMemoryBound(to: UInt8.self), count: segmentTrailerBytes)
+            }
+        }
+        guard output.count <= maximumEncodedSegmentBytes else {
+            throw Failure.budgetExceeded
+        }
+        return output
     }
 
     static func decodeSegment(_ data: Data, expectedSlot: Int) throws -> Segment {
-        guard data.count <= 64 * 1024 * 1024 else { throw Failure.budgetExceeded }
-        let segment: Segment
-        do { segment = try JSONDecoder().decode(Segment.self, from: data) }
-        catch { throw Failure.malformed }
-        guard segment.version == formatVersion else {
-            throw Failure.unsupportedVersion(segment.version)
+        guard data.count <= maximumEncodedSegmentBytes else { throw Failure.budgetExceeded }
+        guard data.count >= segmentHeaderBytes + segmentTrailerBytes else {
+            throw Failure.malformed
         }
-        guard segment.slot == expectedSlot else {
-            throw Failure.wrongSlot(expected: expectedSlot, actual: segment.slot)
+        let header: (version: Int, slot: Int, docCount: Int, uncompressedLen: Int, flags: UInt32) =
+            try data.withUnsafeBytes { raw in
+                let bytes = raw.bindMemory(to: UInt8.self)
+                guard bytes[0] == segmentMagic.0, bytes[1] == segmentMagic.1,
+                      bytes[2] == segmentMagic.2, bytes[3] == segmentMagic.3
+                else { throw Failure.malformed }
+                var reader = BinaryReader(bytes: bytes, offset: 4)
+                let version = Int(try reader.readUInt32LE())
+                guard version == formatVersion else {
+                    throw Failure.unsupportedVersion(version)
+                }
+                let slot = Int(try reader.readUInt32LE())
+                guard slot == expectedSlot else {
+                    throw Failure.wrongSlot(expected: expectedSlot, actual: slot)
+                }
+                let docCount = Int(try reader.readUInt32LE())
+                let uncompressedLen = Int(try reader.readUInt32LE())
+                let flags = try reader.readUInt32LE()
+                return (version, slot, docCount, uncompressedLen, flags)
+            }
+
+        // Verify trailing 8-byte SHA-256 integrity tag covering header + payload.
+        let bodyCount = data.count - segmentTrailerBytes
+        let expectedTag = SHA256.hash(data: data.prefix(bodyCount))
+        let tagMatches = data.withUnsafeBytes { raw -> Bool in
+            guard let base = raw.baseAddress else { return false }
+            let actual = base.advanced(by: bodyCount)
+            return expectedTag.withUnsafeBytes { tagRaw in
+                guard let tagBase = tagRaw.baseAddress else { return false }
+                return memcmp(actual, tagBase, segmentTrailerBytes) == 0
+            }
         }
-        guard segment.documents.count <= 20_000,
-              segment.postings.count <= 2_000_000 else { throw Failure.budgetExceeded }
-        let known = Set(segment.documents.keys)
-        var estimate = 0
-        for (token, ids) in segment.postings {
-            guard !token.isEmpty, token.count <= maximumTokenLength,
-                  ids.count <= segment.documents.count,
-                  Set(ids).count == ids.count,
-                  ids.allSatisfy(known.contains)
+        guard tagMatches else { throw Failure.malformed }
+
+        guard header.docCount <= maximumDocumentsPerSegment,
+              header.uncompressedLen <= maximumEncodedSegmentBytes
+        else { throw Failure.budgetExceeded }
+        guard header.flags == 0 || header.flags == 1 else { throw Failure.malformed }
+
+        if header.docCount == 0 {
+            guard header.uncompressedLen == 0, header.flags == 0,
+                  data.count == segmentHeaderBytes + segmentTrailerBytes
             else { throw Failure.malformed }
+            return Segment(version: formatVersion, slot: expectedSlot, documents: [:])
         }
-        for (id, document) in segment.documents {
-            guard !document.recordDigest.isEmpty, document.entryDigest.count == 64,
-                  document.tokens.count <= maximumTokensPerDocument,
-                  document.bodyResidentBytes >= 0,
-                  document.gramFilter.count == gramFilterByteCount,
-                  document.tokens.allSatisfy({ !$0.isEmpty && $0.count <= maximumTokenLength })
+
+        let payloadLength = bodyCount - segmentHeaderBytes
+        guard header.uncompressedLen > 0, payloadLength > 0,
+              header.docCount <= header.uncompressedLen / gramFilterByteCount
+        else {
+            throw Failure.malformed
+        }
+
+        func parsePayload(_ payloadBytes: UnsafeBufferPointer<UInt8>) throws -> Segment {
+            guard header.docCount <= maximumDocumentsPerSegment,
+                  header.docCount <= payloadBytes.count / gramFilterByteCount
             else { throw Failure.malformed }
-            for token in document.tokens where segment.postings[token]?.contains(id) != true {
+            var reader = BinaryReader(bytes: payloadBytes, offset: 0)
+            var documents: [UUID: Document] = [:]
+            documents.reserveCapacity(header.docCount)
+            var packedIDs: [UUID] = []
+            packedIDs.reserveCapacity(header.docCount)
+            var packedFilters = Data(count: header.docCount * gramFilterByteCount)
+            var estimate = 0
+
+            try packedFilters.withUnsafeMutableBytes { dstRaw in
+                guard let dstBase = dstRaw.baseAddress,
+                      let srcBase = payloadBytes.baseAddress
+                else { throw Failure.malformed }
+                for index in 0..<header.docCount {
+                    let id = try reader.readUUID()
+                    guard Self.slot(for: id) == expectedSlot, documents[id] == nil else {
+                        throw Failure.malformed
+                    }
+                    let recordDigestLen = Int(try reader.readUInt16LE())
+                    guard recordDigestLen > 0, recordDigestLen <= 256 else {
+                        throw Failure.malformed
+                    }
+                    let recordDigest = try reader.readUTF8String(byteCount: recordDigestLen)
+                    let entryDigestLen = Int(try reader.readUInt16LE())
+                    guard entryDigestLen == 64 else { throw Failure.malformed }
+                    let entryDigest = try reader.readUTF8String(byteCount: entryDigestLen)
+                    let textDigestLen = Int(try reader.readUInt16LE())
+                    guard textDigestLen == 0 || textDigestLen == 64 else {
+                        throw Failure.malformed
+                    }
+                    let textDigest = try reader.readUTF8String(byteCount: textDigestLen)
+                    let pinyinLen = Int(try reader.readUInt32LE())
+                    guard pinyinLen <= ClipSearch.maxTextLength else { throw Failure.malformed }
+                    let pinyin = try reader.readUTF8String(byteCount: pinyinLen)
+                    let initialsLen = Int(try reader.readUInt32LE())
+                    guard initialsLen <= ClipSearch.maxTextLength else { throw Failure.malformed }
+                    let initials = try reader.readUTF8String(byteCount: initialsLen)
+                    let overflowByte = try reader.readUInt8()
+                    guard overflowByte == 0 || overflowByte == 1 else { throw Failure.malformed }
+                    let bodyRaw = try reader.readUInt64LE()
+                    guard bodyRaw <= UInt64(maximumResidentBytes) else {
+                        throw Failure.budgetExceeded
+                    }
+                    let bodyResidentBytes = Int(bodyRaw)
+                    let filterLen = Int(try reader.readUInt32LE())
+                    guard filterLen == gramFilterByteCount,
+                          reader.offset + filterLen <= payloadBytes.count
+                    else { throw Failure.malformed }
+
+                    memcpy(
+                        dstBase.advanced(by: index * gramFilterByteCount),
+                        srcBase.advanced(by: reader.offset),
+                        gramFilterByteCount
+                    )
+                    reader.offset += gramFilterByteCount
+
+                    let document = Document(
+                        recordDigest: recordDigest,
+                        entryDigest: entryDigest,
+                        textDigest: textDigest,
+                        pinyin: pinyin,
+                        initials: initials,
+                        overflowed: overflowByte == 1,
+                        bodyResidentBytes: bodyResidentBytes,
+                        gramFilter: Data()
+                    )
+                    let (nextEstimate, overflowed) = estimate.addingReportingOverflow(
+                        Self.estimate(document: document)
+                    )
+                    guard !overflowed, nextEstimate <= maximumResidentBytes else {
+                        throw Failure.budgetExceeded
+                    }
+                    estimate = nextEstimate
+                    documents[id] = document
+                    packedIDs.append(id)
+                }
+            }
+            guard reader.offset == payloadBytes.count else { throw Failure.malformed }
+            return Segment(
+                version: formatVersion,
+                slot: expectedSlot,
+                documents: documents,
+                packedFilterIDs: packedIDs,
+                packedFilters: packedFilters
+            )
+        }
+
+        if header.flags == 0 {
+            guard payloadLength == header.uncompressedLen else { throw Failure.malformed }
+            return try data.withUnsafeBytes { raw in
+                let all = raw.bindMemory(to: UInt8.self)
+                let slice = UnsafeBufferPointer(
+                    rebasing: all[segmentHeaderBytes..<(segmentHeaderBytes + header.uncompressedLen)]
+                )
+                return try parsePayload(slice)
+            }
+        }
+
+        // Allocate `uncompressedLen + 1` so `compression_decode_buffer` distinguishes an
+        // exact fit from an oversized stream that would truncate at `uncompressedLen`.
+        var decompressed = Data(count: header.uncompressedLen + 1)
+        let decodedSize = data.withUnsafeBytes { srcRaw -> Int in
+            decompressed.withUnsafeMutableBytes { dstRaw -> Int in
+                guard let srcBase = srcRaw.bindMemory(to: UInt8.self).baseAddress,
+                      let dstBase = dstRaw.bindMemory(to: UInt8.self).baseAddress
+                else { return 0 }
+                return compression_decode_buffer(
+                    dstBase, dstRaw.count,
+                    srcBase.advanced(by: segmentHeaderBytes), payloadLength,
+                    nil, COMPRESSION_LZFSE
+                )
+            }
+        }
+        guard decodedSize == header.uncompressedLen else { throw Failure.malformed }
+        return try decompressed.withUnsafeBytes { raw in
+            let all = raw.bindMemory(to: UInt8.self)
+            let slice = UnsafeBufferPointer(rebasing: all[0..<header.uncompressedLen])
+            return try parsePayload(slice)
+        }
+    }
+
+    private struct BinaryReader {
+        let bytes: UnsafeBufferPointer<UInt8>
+        var offset: Int
+
+        mutating func readUInt8() throws -> UInt8 {
+            guard offset < bytes.count else { throw Failure.malformed }
+            let value = bytes[offset]
+            offset += 1
+            return value
+        }
+
+        mutating func readUInt16LE() throws -> UInt16 {
+            guard offset + 2 <= bytes.count else { throw Failure.malformed }
+            let value = UInt16(bytes[offset]) | (UInt16(bytes[offset + 1]) << 8)
+            offset += 2
+            return value
+        }
+
+        mutating func readUInt32LE() throws -> UInt32 {
+            guard offset + 4 <= bytes.count else { throw Failure.malformed }
+            let value = UInt32(bytes[offset])
+                | (UInt32(bytes[offset + 1]) << 8)
+                | (UInt32(bytes[offset + 2]) << 16)
+                | (UInt32(bytes[offset + 3]) << 24)
+            offset += 4
+            return value
+        }
+
+        mutating func readUInt64LE() throws -> UInt64 {
+            guard offset + 8 <= bytes.count else { throw Failure.malformed }
+            var value: UInt64 = 0
+            for index in 0..<8 {
+                value |= UInt64(bytes[offset + index]) << UInt64(index * 8)
+            }
+            offset += 8
+            return value
+        }
+
+        mutating func readUUID() throws -> UUID {
+            guard offset + 16 <= bytes.count else { throw Failure.malformed }
+            let i = offset
+            offset += 16
+            return UUID(uuid: (
+                bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3],
+                bytes[i + 4], bytes[i + 5], bytes[i + 6], bytes[i + 7],
+                bytes[i + 8], bytes[i + 9], bytes[i + 10], bytes[i + 11],
+                bytes[i + 12], bytes[i + 13], bytes[i + 14], bytes[i + 15]
+            ))
+        }
+
+        mutating func readUTF8String(byteCount: Int) throws -> String {
+            guard byteCount >= 0, offset + byteCount <= bytes.count else {
                 throw Failure.malformed
             }
-            estimate += Self.estimate(document: document)
-            guard estimate <= maximumResidentBytes else { throw Failure.budgetExceeded }
+            if byteCount == 0 { return "" }
+            let slice = UnsafeBufferPointer(rebasing: bytes[offset..<(offset + byteCount)])
+            offset += byteCount
+            guard let string = String(bytes: slice, encoding: .utf8) else {
+                throw Failure.malformed
+            }
+            return string
         }
-        return segment
+    }
+
+    @inline(__always)
+    private static func appendLE(_ value: UInt16, to data: inout Data) {
+        var le = value.littleEndian
+        withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
+    }
+
+    @inline(__always)
+    private static func appendLE(_ value: UInt32, to data: inout Data) {
+        var le = value.littleEndian
+        withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
+    }
+
+    @inline(__always)
+    private static func appendLE(_ value: UInt64, to data: inout Data) {
+        var le = value.littleEndian
+        withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
+    }
+
+    @inline(__always)
+    private static func appendUTF8(_ string: String, to data: inout Data) {
+        guard !string.isEmpty else { return }
+        let appended = string.utf8.withContiguousStorageIfAvailable { buffer -> Bool in
+            if let base = buffer.baseAddress {
+                data.append(base, count: buffer.count)
+            }
+            return true
+        }
+        if appended == nil {
+            data.append(contentsOf: string.utf8)
+        }
+    }
+
+    @inline(__always)
+    private static func uuidLessThan(_ lhs: UUID, _ rhs: UUID) -> Bool {
+        var a = lhs.uuid
+        var b = rhs.uuid
+        return withUnsafeBytes(of: &a) { ab in
+            withUnsafeBytes(of: &b) { bb in
+                memcmp(ab.baseAddress!, bb.baseAddress!, 16) < 0
+            }
+        }
+    }
+
+    /// True when at least one lexical token of `term` produces a selective q-gram probe.
+    /// Non-selective queries (short terms, CJK/punctuation, or high-edit-allowance terms)
+    /// match every indexed document and can skip `candidates(for:)` altogether.
+    static func hasSelectiveProbe(for term: String, fuzzy: Bool = true) -> Bool {
+        let parts = lexicalTokens(in: term, limit: 32).values
+        for part in parts {
+            if GramProbe(term: part, fuzzy: fuzzy).isSelective { return true }
+        }
+        return false
     }
 
     func candidates(
         for term: String, fuzzy: Bool = true,
         cancellation: ClipSearchCancellationToken? = nil
     ) -> ClipSearchCandidateResult {
+        if cancellation?.isCancelled == true {
+            return ClipSearchCandidateResult(ids: [], cancelled: true)
+        }
         let parts = Self.lexicalTokens(in: term, limit: 32).values
         // Punctuation-only terms cannot be represented in the lexical index. All ids are
         // therefore the only safe candidate set; the normal verifier remains decisive.
@@ -774,13 +1233,13 @@ struct ClipSearchIndex: Sendable {
             if cancellation?.isCancelled == true {
                 return ClipSearchCandidateResult(ids: [], cancelled: true)
             }
-            var matches = Set<UUID>()
             let probe = GramProbe(term: part, fuzzy: fuzzy)
-            // The fixed filter represents every token, not only the bounded posting
-            // lexicon. A 5,000-document scan is ~40MiB of compact sequential reads and
-            // never touches 160MiB of bodies or walks millions of token Dictionary keys.
+            guard probe.isSelective else { continue }
+            var matches = Set<UUID>()
+            // The fixed filter represents every token. A 5,000-document scan is ~40MiB
+            // of compact sequential reads and never touches 160MiB of bodies.
             var visited = 0
-            for slot in gramTables.keys.sorted() {
+            for slot in 0..<Self.segmentCount {
                 guard let table = gramTables[slot] else { continue }
                 table.bytes.withUnsafeBytes { rawBuffer in
                     let bytes = rawBuffer.bindMemory(to: UInt8.self)
@@ -801,69 +1260,7 @@ struct ClipSearchIndex: Sendable {
             combined = combined.map { $0.intersection(matches) } ?? matches
             if combined?.isEmpty == true { break }
         }
-        return ClipSearchCandidateResult(ids: combined ?? [], cancelled: false)
-    }
-
-    private mutating func upgradeDocument(id: UUID, document: Document) {
-        let slot = Self.slot(for: id)
-        guard var segment = segments[slot], let previous = segment.documents[id] else { return }
-        let delta = Self.estimateStructure(document: document)
-            - Self.estimateStructure(document: previous)
-        guard delta >= 0, estimatedResidentBytes + delta <= residentLimit else { return }
-        segment.documents[id] = document
-        for token in document.tokens { segment.postings[token, default: []].append(id) }
-        segments[slot] = segment
-        estimatedResidentBytes += delta
-        peakBuildResidentBytes = max(peakBuildResidentBytes, estimatedResidentBytes)
-    }
-
-    private static func remove(_ id: UUID, from segment: inout Segment) {
-        guard let previous = segment.documents.removeValue(forKey: id) else { return }
-        for token in previous.tokens {
-            guard var ids = segment.postings[token] else { continue }
-            ids.removeAll { $0 == id }
-            if ids.isEmpty { segment.postings[token] = nil }
-            else { segment.postings[token] = ids }
-        }
-    }
-
-    private static func tokens(
-        record: ClipRecord, entry: ClipSearchEntry,
-        maximumPostingBytes: Int = .max
-    ) -> (values: [String], overflowed: Bool) {
-        var set = Set<String>()
-        var overflowed = false
-        let maximumCount: Int
-        if maximumPostingBytes == .max {
-            maximumCount = maximumTokensPerDocument
-        } else {
-            let worstSinglePosting = minimumPostingBytes + (2 * maximumTokenLength)
-            maximumCount = min(
-                maximumTokensPerDocument, max(0, maximumPostingBytes / worstSinglePosting)
-            )
-        }
-        for source in [record.preview, record.sourceName ?? "", entry.text, entry.pinyin, entry.initials] {
-            let result = lexicalTokens(in: source, limit: maximumCount - set.count)
-            set.formUnion(result.values)
-            overflowed = overflowed || result.overflowed
-            if set.count >= maximumCount { overflowed = true; break }
-        }
-        return (set.sorted(), overflowed)
-    }
-
-    private static func makeDocument(
-        record: ClipRecord, entry: ClipSearchEntry, maximumPostingBytes: Int = .max,
-        gramFilter: Data? = nil
-    ) -> Document {
-        let tokenized = tokens(
-            record: record, entry: entry, maximumPostingBytes: maximumPostingBytes
-        )
-        return Document(
-            recordDigest: record.digest, entryDigest: digest(entry),
-            tokens: tokenized.values, overflowed: tokenized.overflowed,
-            bodyResidentBytes: estimateBody(entry: entry),
-            gramFilter: gramFilter ?? makeGramFilter(record: record, entry: entry)
-        )
+        return ClipSearchCandidateResult(ids: combined ?? documentIDs, cancelled: false)
     }
 
     private static func makePackedOverflowSegment(
@@ -881,76 +1278,163 @@ struct ClipSearchIndex: Sendable {
                 let filter = UnsafeMutableBufferPointer(
                     rebasing: allBytes[start..<(start + gramFilterByteCount)]
                 )
-                fillGramFilter(record: record, entry: entry, bytes: filter)
+                fillGramFilter(
+                    preview: record.preview, sourceName: record.sourceName,
+                    entry: entry, bytes: filter
+                )
                 documents[record.id] = Document(
-                    recordDigest: record.digest, entryDigest: digest(entry), tokens: [],
-                    overflowed: true, bodyResidentBytes: estimateBody(entry: entry),
+                    recordDigest: record.digest,
+                    entryDigest: digest(entry),
+                    textDigest: textDigest(entry.text),
+                    pinyin: entry.pinyin,
+                    initials: entry.initials,
+                    overflowed: true,
+                    bodyResidentBytes: estimateBody(entry: entry),
                     gramFilter: Data()
                 )
             }
         }
         return (
-            Segment(slot: slot, documents: documents, postings: [:]),
+            Segment(slot: slot, documents: documents),
             GramTable(ids: ids, bytes: packed)
         )
     }
 
-    private static func makeGramFilter(record: ClipRecord, entry: ClipSearchEntry) -> Data {
+    static func makeGramFilter(
+        preview: String, sourceName: String?, entry: ClipSearchEntry
+    ) -> Data {
         var filter = Data(count: gramFilterByteCount)
         filter.withUnsafeMutableBytes { rawBuffer in
             fillGramFilter(
-                record: record, entry: entry,
+                preview: preview, sourceName: sourceName, entry: entry,
                 bytes: rawBuffer.bindMemory(to: UInt8.self)
             )
         }
         return filter
     }
 
+    static func addGrams(of source: String, into filter: inout Data) {
+        guard filter.count == gramFilterByteCount, !source.isEmpty else { return }
+        filter.withUnsafeMutableBytes { rawBuffer in
+            addASCIIOrNormalizedGrams(source, into: rawBuffer.bindMemory(to: UInt8.self))
+        }
+    }
+
     private static func fillGramFilter(
-        record: ClipRecord, entry: ClipSearchEntry,
+        preview: String, sourceName: String?, entry: ClipSearchEntry,
         bytes: UnsafeMutableBufferPointer<UInt8>
     ) {
-        func add(_ source: String) {
-            let sourceBytes: [UInt8]
-            if source.utf8.allSatisfy({ $0 < 0x80 }) {
-                sourceBytes = Array(source.utf8)
-            } else {
-                sourceBytes = Array(normalise(source).utf8)
-            }
-            var first: UInt8?
-            var second: UInt8?
-            var thirdBack: UInt8?
-            var fourthBack: UInt8?
-            for raw in sourceBytes {
+        if entry.text != preview {
+            addASCIIOrNormalizedGrams(preview, into: bytes)
+        }
+        if let sourceName, !sourceName.isEmpty {
+            addASCIIOrNormalizedGrams(sourceName, into: bytes)
+        }
+        addASCIIOrNormalizedGrams(entry.text, into: bytes)
+        if !entry.pinyin.isEmpty { addASCIIOrNormalizedGrams(entry.pinyin, into: bytes) }
+        if !entry.initials.isEmpty { addASCIIOrNormalizedGrams(entry.initials, into: bytes) }
+    }
+
+    @inline(__always)
+    private static func addASCIIOrNormalizedGrams(
+        _ source: String, into bytes: UnsafeMutableBufferPointer<UInt8>
+    ) {
+        @inline(__always)
+        func feedBuffer(
+            _ utf8: UnsafeBufferPointer<UInt8>, allowNonASCII: Bool
+        ) -> Bool {
+            var first: UInt8 = 0
+            var second: UInt8 = 0
+            var thirdBack: UInt8 = 0
+            var fourthBack: UInt8 = 0
+            var run = 0
+            let count = utf8.count
+            var index = 0
+            while index < count {
+                let raw = utf8[index]
+                if raw >= 0x80 {
+                    if allowNonASCII {
+                        // GramProbe is strictly ASCII; non-ASCII bytes after normalisation
+                        // cannot be queried and must not pollute Bloom bits.
+                        run = 0
+                        index += 1
+                        continue
+                    }
+                    // Fast-skip UTF-8 sequences that never fold to ASCII alphanumerics:
+                    // 3-byte CJK/punctuation/Kana (`0xE3...0xE9`) and Hangul
+                    // (`0xEA 0xB0...0xBF`, `0xEB...0xEC`, `0xED 0x80...0x9F`), plus
+                    // 4-byte emoji/supplementary planes (`0xF0...0xF4`). Fall back to ICU
+                    // `normalise` for Latin/diacritic/fullwidth/compatibility lead bytes
+                    // (`0xC2...0xE2`, `0xEA` < `0xB0`, `0xEE...0xEF`) and malformed UTF-8.
+                    if raw >= 0xE3 && raw <= 0xED {
+                        guard index + 2 < count else { return false }
+                        let b1 = utf8[index + 1]
+                        let b2 = utf8[index + 2]
+                        guard (b1 & 0xC0) == 0x80, (b2 & 0xC0) == 0x80 else { return false }
+                        if raw == 0xEA, b1 < 0xB0 { return false }
+                        if raw == 0xED, b1 > 0x9F { return false }
+                        run = 0
+                        index += 3
+                        continue
+                    }
+                    if raw >= 0xF0 && raw <= 0xF4 {
+                        guard index + 3 < count else { return false }
+                        let b1 = utf8[index + 1]
+                        let b2 = utf8[index + 2]
+                        let b3 = utf8[index + 3]
+                        guard (b1 & 0xC0) == 0x80, (b2 & 0xC0) == 0x80, (b3 & 0xC0) == 0x80 else {
+                            return false
+                        }
+                        if raw == 0xF0, b1 < 0x90 { return false }
+                        if raw == 0xF4, b1 > 0x8F { return false }
+                        run = 0
+                        index += 4
+                        continue
+                    }
+                    return false
+                }
                 let byte = raw >= 65 && raw <= 90 ? raw + 32 : raw
-                let lexical = (byte >= 97 && byte <= 122)
-                    || (byte >= 48 && byte <= 57) || byte >= 0x80
-                guard lexical else {
-                    first = nil
-                    second = nil
-                    thirdBack = nil
-                    fourthBack = nil
-                    continue
+                let lexical = (byte >= 97 && byte <= 122) || (byte >= 48 && byte <= 57)
+                if lexical {
+                    if run >= 2 {
+                        let bit = gram3Bit(first, second, byte)
+                        bytes[bit >> 3] |= UInt8(1) << UInt8(bit & 7)
+                    }
+                    if run >= 4 {
+                        let bit = gram5Bit(fourthBack, thirdBack, first, second, byte)
+                        bytes[bit >> 3] |= UInt8(1) << UInt8(bit & 7)
+                    }
+                    fourthBack = thirdBack
+                    thirdBack = first
+                    first = second
+                    second = byte
+                    if run < 4 { run += 1 }
+                } else {
+                    run = 0
                 }
-                if let first, let second {
-                    let bit = gram3Bit(first, second, byte)
-                    bytes[bit >> 3] |= UInt8(1) << UInt8(bit & 7)
-                }
-                if let fourthBack, let thirdBack, let first, let second {
-                    let bit = gram5Bit(fourthBack, thirdBack, first, second, byte)
-                    bytes[bit >> 3] |= UInt8(1) << UInt8(bit & 7)
-                }
-                fourthBack = thirdBack
-                thirdBack = first
-                first = second
-                second = byte
+                index += 1
+            }
+            return true
+        }
+
+        let completed: Bool
+        if let fast = source.utf8.withContiguousStorageIfAvailable({
+            feedBuffer($0, allowNonASCII: false)
+        }) {
+            completed = fast
+        } else {
+            var copy = source
+            completed = copy.withUTF8 { feedBuffer($0, allowNonASCII: false) }
+        }
+        if !completed {
+            let folded = normalise(source)
+            if folded.utf8.withContiguousStorageIfAvailable({
+                _ = feedBuffer($0, allowNonASCII: true)
+            }) == nil {
+                var copy = folded
+                copy.withUTF8 { _ = feedBuffer($0, allowNonASCII: true) }
             }
         }
-        add(record.preview)
-        if let source = record.sourceName { add(source) }
-        add(entry.text)
-        if !entry.pinyin.isEmpty { add(entry.pinyin) }
-        if !entry.initials.isEmpty { add(entry.initials) }
     }
 
     private static func gram3Bit(_ first: UInt8, _ second: UInt8, _ third: UInt8) -> Int {
@@ -1052,7 +1536,40 @@ struct ClipSearchIndex: Sendable {
     }
 
     static func normalise(_ value: String) -> String {
-        value.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
+        var needsSlowPath = false
+        let fastResult: String?? = value.utf8.withContiguousStorageIfAvailable { bytes -> String? in
+            var hasUppercase = false
+            for byte in bytes {
+                if byte >= 0x80 { needsSlowPath = true; return nil }
+                if byte >= 65 && byte <= 90 { hasUppercase = true }
+            }
+            if !hasUppercase { return value }
+            var lowered = [UInt8](repeating: 0, count: bytes.count)
+            for idx in 0..<bytes.count {
+                let b = bytes[idx]
+                lowered[idx] = (b >= 65 && b <= 90) ? b + 32 : b
+            }
+            return String(decoding: lowered, as: UTF8.self)
+        }
+        if !needsSlowPath, let result = fastResult ?? nil { return result }
+        if !needsSlowPath, fastResult == nil {
+            var allASCII = true
+            var hasUppercase = false
+            for byte in value.utf8 {
+                if byte >= 0x80 { allASCII = false; break }
+                if byte >= 65 && byte <= 90 { hasUppercase = true }
+            }
+            if allASCII {
+                if !hasUppercase { return value }
+                var lowered: [UInt8] = []
+                lowered.reserveCapacity(value.utf8.count)
+                for byte in value.utf8 {
+                    lowered.append(byte >= 65 && byte <= 90 ? byte + 32 : byte)
+                }
+                return String(decoding: lowered, as: UTF8.self)
+            }
+        }
+        return value.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
             .lowercased()
     }
 
@@ -1061,6 +1578,8 @@ struct ClipSearchIndex: Sendable {
         var minimum3Hits: Int
         var bits5: [Int]
         var minimum5Hits: Int
+
+        var isSelective: Bool { minimum3Hits > 0 || minimum5Hits > 0 }
 
         init(term: String, fuzzy: Bool) {
             let bytes = Array(term.utf8)
@@ -1087,9 +1606,7 @@ struct ClipSearchIndex: Sendable {
         }
 
         func mightMatch(_ filter: Data) -> Bool {
-            guard (!bits3.isEmpty && minimum3Hits > 0)
-                    || (!bits5.isEmpty && minimum5Hits > 0),
-                  filter.count == ClipSearchIndex.gramFilterByteCount else { return true }
+            guard isSelective, filter.count == ClipSearchIndex.gramFilterByteCount else { return true }
             return filter.withUnsafeBytes {
                 mightMatch($0.bindMemory(to: UInt8.self), startingAt: 0)
             }
@@ -1098,8 +1615,7 @@ struct ClipSearchIndex: Sendable {
         func mightMatch(
             _ filter: UnsafeBufferPointer<UInt8>, startingAt start: Int
         ) -> Bool {
-            guard (!bits3.isEmpty && minimum3Hits > 0)
-                    || (!bits5.isEmpty && minimum5Hits > 0),
+            guard isSelective,
                   start >= 0,
                   start + ClipSearchIndex.gramFilterByteCount <= filter.count
             else { return true }
@@ -1144,28 +1660,70 @@ struct ClipSearchIndex: Sendable {
 
     static func editDistance(_ left: String, _ right: String, limit: Int) -> Int {
         let a = Array(left), b = Array(right)
+        var previous: [Int] = []
+        var current: [Int] = []
+        return editDistance(a, b, limit: limit, previous: &previous, current: &current)
+    }
+
+    static func editDistance<T: Equatable>(
+        _ a: [T], _ b: [T], limit: Int,
+        previous: inout [Int], current: inout [Int]
+    ) -> Int {
         guard abs(a.count - b.count) <= limit else { return limit + 1 }
-        var previous = Array(0...b.count)
-        for (row, value) in a.enumerated() {
-            var current = [row + 1] + Array(repeating: 0, count: b.count)
-            var rowMinimum = current[0]
-            for column in b.indices {
-                current[column + 1] = min(
+        let cols = b.count + 1
+        if previous.count < cols { previous = Array(repeating: 0, count: cols) }
+        if current.count < cols { current = Array(repeating: 0, count: cols) }
+        for column in 0..<cols { previous[column] = column }
+        for row in 0..<a.count {
+            let value = a[row]
+            current[0] = row + 1
+            var rowMinimum = row + 1
+            for column in 0..<b.count {
+                let best = min(
                     previous[column + 1] + 1,
-                    current[column] + 1,
-                    previous[column] + (value == b[column] ? 0 : 1)
+                    min(
+                        current[column] + 1,
+                        previous[column] + (value == b[column] ? 0 : 1)
+                    )
                 )
-                rowMinimum = min(rowMinimum, current[column + 1])
+                current[column + 1] = best
+                if best < rowMinimum { rowMinimum = best }
             }
             if rowMinimum > limit { return limit + 1 }
-            previous = current
+            swap(&previous, &current)
         }
         return previous[b.count]
     }
 
-    private static func digest(_ entry: ClipSearchEntry) -> String {
-        let data = Data((entry.text + "\0" + entry.pinyin + "\0" + entry.initials).utf8)
-        return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    @inline(__always)
+    private static func feedUTF8(_ string: String, into hasher: inout SHA256) {
+        let fed = string.utf8.withContiguousStorageIfAvailable { buffer -> Bool in
+            hasher.update(bufferPointer: UnsafeRawBufferPointer(buffer))
+            return true
+        }
+        if fed == nil {
+            var copy = string
+            copy.withUTF8 { buffer in
+                hasher.update(bufferPointer: UnsafeRawBufferPointer(buffer))
+            }
+        }
+    }
+
+    static func digest(_ entry: ClipSearchEntry) -> String {
+        var hasher = SHA256()
+        var zero: UInt8 = 0
+        feedUTF8(entry.text, into: &hasher)
+        withUnsafeBytes(of: &zero) { hasher.update(bufferPointer: $0) }
+        feedUTF8(entry.pinyin, into: &hasher)
+        withUnsafeBytes(of: &zero) { hasher.update(bufferPointer: $0) }
+        feedUTF8(entry.initials, into: &hasher)
+        return ClipHex.string(hasher.finalize())
+    }
+
+    static func textDigest(_ text: String) -> String {
+        var hasher = SHA256()
+        feedUTF8(text, into: &hasher)
+        return ClipHex.string(hasher.finalize())
     }
 
     private static func estimate(document: Document) -> Int {
@@ -1176,13 +1734,7 @@ struct ClipSearchIndex: Sendable {
         // Resident segments pack these bytes into `GramTable`; persisted/materialised
         // documents carry the same bytes individually. Charge the full fixed width in
         // both forms so compaction cannot make the accounting counter look smaller.
-        512 + 64 + gramFilterByteCount + postingBytes(document: document)
-    }
-
-    private static func postingBytes(document: Document) -> Int {
-        document.tokens.reduce(0) {
-            $0 + minimumPostingBytes + (2 * $1.utf8.count)
-        }
+        512 + 64 + gramFilterByteCount
     }
 
     private static func estimateBody(entry: ClipSearchEntry) -> Int {
@@ -1213,45 +1765,82 @@ enum ClipSearch {
         if text.utf8.count <= maxTextLength {
             capped = text
         } else {
-            var bytes = 0
-            var end = text.startIndex
-            for character in text {
-                let width = character.utf8.count
-                guard bytes + width <= maxTextLength else { break }
-                bytes += width
-                end = text.index(after: end)
+            let utf8 = text.utf8
+            var cursor = utf8.index(utf8.startIndex, offsetBy: maxTextLength)
+            // Back up over any UTF-8 continuation bytes (at most 3 bytes) to reach a
+            // valid Unicode scalar boundary without exceeding `maxTextLength`.
+            while cursor > utf8.startIndex, (utf8[cursor] & 0xC0) == 0x80 {
+                cursor = utf8.index(before: cursor)
+            }
+            let end: String.Index
+            if cursor == text.endIndex {
+                end = cursor
+            } else {
+                // If `cursor` falls inside a multi-scalar grapheme cluster (e.g. ZWJ
+                // emoji or CRLF), `index(before: index(after:))` snaps cleanly down to
+                // the start of that grapheme cluster; if already on a boundary it stays.
+                end = text.index(before: text.index(after: cursor))
             }
             capped = String(text[..<end])
         }
         guard !capped.isEmpty else { return nil }
-        let romanised = romanise(String(capped.prefix(pinyinSourceLength)))
+        let romanised: (compact: String, initials: String)
+        if let cjkPrefix = cjkPinyinPrefix(of: capped) {
+            romanised = romanise(cjkPrefix)
+        } else {
+            romanised = ("", "")
+        }
         return ClipSearchEntry(text: capped, pinyin: romanised.compact, initials: romanised.initials)
+    }
+
+    /// Returns the first `pinyinSourceLength` characters as an allocated `String` only
+    /// when that prefix actually contains CJK scalars; pure-ASCII inputs pay zero copies.
+    private static func cjkPinyinPrefix(of text: String) -> String? {
+        let fastPureASCII = text.utf8.withContiguousStorageIfAvailable { bytes -> Bool in
+            let limit = min(bytes.count, pinyinSourceLength)
+            for idx in 0..<limit {
+                let b = bytes[idx]
+                // Any non-ASCII byte or CR (which pairs with LF as 1 Character) takes
+                // the exact Character-slice check below.
+                if b >= 0x80 || b == 0x0D { return false }
+            }
+            return true
+        }
+        if fastPureASCII == true { return nil }
+        let prefix = text.prefix(pinyinSourceLength)
+        guard prefix.unicodeScalars.contains(where: isCJK) else { return nil }
+        return String(prefix)
     }
 
     /// Runs `CFStringTransform` twice: Mandarin-Latin produces tone marks, which nobody
     /// types, so a second pass strips them back down to plain ASCII.
     private static func romanise(_ text: String) -> (compact: String, initials: String) {
-        guard text.unicodeScalars.contains(where: isCJK) else { return ("", "") }
-
         let mutable = NSMutableString(string: text) as CFMutableString
         CFStringTransform(mutable, nil, kCFStringTransformMandarinLatin, false)
         CFStringTransform(mutable, nil, kCFStringTransformStripDiacritics, false)
 
-        var compact = ""
-        var initials = ""
+        let transformed = mutable as String
+        var compactBytes: [UInt8] = []
+        compactBytes.reserveCapacity(transformed.utf8.count)
+        var initialBytes: [UInt8] = []
+        initialBytes.reserveCapacity(min(transformed.utf8.count, 128))
         var atSyllableStart = true
-        for scalar in (mutable as String).lowercased().unicodeScalars {
-            guard scalar.value >= 97, scalar.value <= 122 else {
+        for raw in transformed.utf8 {
+            let byte = raw >= 65 && raw <= 90 ? raw + 32 : raw
+            guard byte >= 97 && byte <= 122 else {
                 atSyllableStart = true
                 continue
             }
             if atSyllableStart {
-                initials.unicodeScalars.append(scalar)
+                initialBytes.append(byte)
                 atSyllableStart = false
             }
-            compact.unicodeScalars.append(scalar)
+            compactBytes.append(byte)
         }
-        return (compact, initials)
+        return (
+            String(decoding: compactBytes, as: UTF8.self),
+            String(decoding: initialBytes, as: UTF8.self)
+        )
     }
 
     private static func isCJK(_ scalar: Unicode.Scalar) -> Bool {
@@ -1274,31 +1863,45 @@ enum ClipSearch {
         query.split(whereSeparator: \.isWhitespace).map { $0.lowercased() }
     }
 
+    private static func foldedASCIINeedle(_ needle: String) -> [UInt8]? {
+        guard !needle.isEmpty else { return nil }
+        var folded: [UInt8] = []
+        folded.reserveCapacity(needle.utf8.count)
+        for byte in needle.utf8 {
+            guard byte < 0x80 else { return nil }
+            folded.append(byte >= 65 && byte <= 90 ? byte + 32 : byte)
+        }
+        return folded
+    }
+
     /// The one comparison every search path uses: case- and accent-insensitive, so
     /// "cafe" finds "Café" and a query never has to match the exact keystrokes.
     static func firstRange(of needle: String, in haystack: String) -> Range<String.Index>? {
+        firstRange(of: needle, foldedASCII: foldedASCIINeedle(needle), in: haystack)
+    }
+
+    private static func firstRange(
+        of needle: String, foldedASCII: [UInt8]?, in haystack: String
+    ) -> Range<String.Index>? {
         // Clipboard bodies are overwhelmingly ASCII code, URLs and identifiers. ICU's
         // case+diacritic search costs several milliseconds per 32KiB false candidate.
         // Scan contiguous UTF-8 directly when both sides are ASCII, folding A-Z inline;
         // any non-ASCII byte falls through to the exact Unicode-aware implementation.
-        let needleBytes = Array(needle.utf8)
-        if !needleBytes.isEmpty, needleBytes.allSatisfy({ $0 < 0x80 }) {
-            let foldedNeedle = needleBytes.map { byte in
-                byte >= 65 && byte <= 90 ? byte + 32 : byte
-            }
+        if let foldedNeedle = foldedASCII, !foldedNeedle.isEmpty {
             var offsets: (Int, Int)?
             var fullyASCII = true
             let contiguous = haystack.utf8.withContiguousStorageIfAvailable { bytes in
                 guard bytes.count >= foldedNeedle.count else {
-                    fullyASCII = bytes.allSatisfy { $0 < 0x80 }
+                    for byte in bytes where byte >= 0x80 { fullyASCII = false; return }
                     return
                 }
                 let lastStart = bytes.count - foldedNeedle.count
+                let targetFirst = foldedNeedle[0]
                 for start in 0...lastStart {
                     let first = bytes[start]
                     if first >= 0x80 { fullyASCII = false; return }
                     let foldedFirst = first >= 65 && first <= 90 ? first + 32 : first
-                    guard foldedFirst == foldedNeedle[0] else { continue }
+                    guard foldedFirst == targetFirst else { continue }
                     var matched = true
                     for offset in 1..<foldedNeedle.count {
                         let value = bytes[start + offset]
@@ -1307,13 +1910,23 @@ enum ClipSearch {
                         if folded != foldedNeedle[offset] { matched = false; break }
                     }
                     if matched {
-                        offsets = (start, start + foldedNeedle.count)
+                        let end = start + foldedNeedle.count
+                        if (start > 0 && bytes[start] == 0x0A && bytes[start - 1] == 0x0D)
+                            || (end < bytes.count
+                                && (bytes[end] >= 0x80
+                                    || (bytes[end] == 0x0A && bytes[end - 1] == 0x0D))) {
+                            fullyASCII = false
+                            return
+                        }
+                        offsets = (start, end)
                         return
                     }
                 }
-                // The loop only inspects candidate starts and a matching prefix. Confirm
-                // the whole body is ASCII before treating a miss as authoritative.
-                fullyASCII = bytes.allSatisfy { $0 < 0x80 }
+                // `0...lastStart` were already checked for `< 0x80` on every iteration;
+                // only the final `foldedNeedle.count - 1` trailing bytes remain unchecked.
+                for tail in (lastStart + 1)..<bytes.count {
+                    if bytes[tail] >= 0x80 { fullyASCII = false; return }
+                }
             } != nil
             if contiguous, let offsets {
                 let lower = haystack.utf8.index(
@@ -1337,7 +1950,7 @@ enum ClipSearch {
     /// would run a pinyin comparison against every CJK entry in the history.
     private static func isLatinOnly(_ term: String) -> Bool {
         guard !term.isEmpty else { return false }
-        return term.unicodeScalars.allSatisfy { $0.value >= 97 && $0.value <= 122 }
+        return term.utf8.allSatisfy { $0 >= 97 && $0 <= 122 }
     }
 
     static func matches(record: ClipRecord, entry: ClipSearchEntry?, terms: [String]) -> Bool {
@@ -1399,45 +2012,72 @@ enum ClipSearch {
     private struct Relevance {
         var score: Int
         var explanations: [ClipSearchMatchExplanation]
+        /// Match range in `entry.text` for the first positive term that did not appear
+        /// in `record.preview`, avoiding a second 32KiB scan for context snippets.
+        var hiddenContextRange: Range<String.Index>?
     }
 
-    /// One query term plus its case/diacritic-folded form.
-    ///
-    /// Folding is a full Unicode transform and an allocation. The term does not change
-    /// between candidates, so a search over 5,000 rows used to run the identical
-    /// `normalise` 5,000 times per term for no new information.
+    private struct MatchResult {
+        var score: Int
+        var explanation: ClipSearchMatchExplanation
+        var matchedInPreview: Bool
+        var entryRange: Range<String.Index>?
+        /// True when `entry.text` was already confirmed not to contain a literal match.
+        var checkedEntryLiteral: Bool
+    }
+
+    /// One query term plus all per-query derived matching state, computed once per
+    /// search instead of once per candidate record.
     private struct PreparedTerm {
         let term: ClipQueryTerm
         let normalized: String
+        let asciiNeedle: [UInt8]?
+        let isLatinOnly: Bool
+        let fuzzyQueryToken: String?
+        let fuzzyQueryASCII: [UInt8]?
+        let fuzzyQueryChars: [Character]
+        let fuzzyAllowance: Int
+
+        init(term: ClipQueryTerm) {
+            self.term = term
+            let normalized = ClipSearchIndex.normalise(term.value)
+            self.normalized = normalized
+            self.asciiNeedle = ClipSearch.foldedASCIINeedle(term.value)
+            self.isLatinOnly = ClipSearch.isLatinOnly(normalized)
+            let tokens = ClipSearch.lexicalTerms(normalized)
+            if tokens.count == 1 {
+                let token = tokens[0]
+                let allowed = ClipSearchIndex.fuzzyAllowance(for: token)
+                if allowed > 0 {
+                    self.fuzzyQueryToken = token
+                    self.fuzzyQueryASCII = ClipSearch.foldedASCIINeedle(token)
+                    self.fuzzyQueryChars = Array(token)
+                    self.fuzzyAllowance = allowed
+                    return
+                }
+            }
+            self.fuzzyQueryToken = nil
+            self.fuzzyQueryASCII = nil
+            self.fuzzyQueryChars = []
+            self.fuzzyAllowance = 0
+        }
     }
 
-    /// Per-record folded text, computed at most once per record per search and reused by
-    /// every term. The entry body is the expensive one — up to 32KiB through ICU — and
-    /// is only produced when a fuzzy comparison actually needs it.
+    private struct PreparedAppTerm {
+        let term: ClipQueryTerm
+        let asciiNeedle: [UInt8]?
+    }
+
+    /// Per-record folded body cache, populated lazily only when a Unicode fuzzy scan
+    /// actually needs it. Literal preview/source/body checks never allocate ICU folds.
     private struct NormalizedRecord {
         let record: ClipRecord
         let entry: ClipSearchEntry?
-        private var previewCache: String?
-        private var sourceCache: String??
         private var entryTextCache: String?
 
         init(record: ClipRecord, entry: ClipSearchEntry?) {
             self.record = record
             self.entry = entry
-        }
-
-        mutating func preview() -> String {
-            if let previewCache { return previewCache }
-            let value = ClipSearchIndex.normalise(record.preview)
-            previewCache = value
-            return value
-        }
-
-        mutating func sourceName() -> String? {
-            if let sourceCache { return sourceCache }
-            let value = record.sourceName.map(ClipSearchIndex.normalise)
-            sourceCache = .some(value)
-            return value
         }
 
         mutating func entryText() -> String? {
@@ -1455,14 +2095,16 @@ enum ClipSearch {
         if request.cancellation?.isCancelled == true {
             return ClipSearchOutcome(records: [], terms: query.highlightTerms, contexts: [:], cancelled: true)
         }
+        if query.isEmpty {
+            return ClipSearchOutcome(records: snapshot.records, terms: [], contexts: [:])
+        }
 
         var candidateIDs: Set<UUID>?
         if let inverted = snapshot.invertedIndex {
-            // Built at most once, and only for a query that actually consults the index.
-            // This used to materialise a full copy of every record id and subtract from
-            // it on every keystroke, including queries with no positive text term at all.
+            // Built at most once, and only for a query that has a selective q-gram probe.
             var unrepresented: Set<UUID>?
             for term in query.textTerms where !term.negated {
+                guard ClipSearchIndex.hasSelectiveProbe(for: term.value) else { continue }
                 let result = inverted.candidates(
                     for: term.value, cancellation: request.cancellation
                 )
@@ -1492,15 +2134,19 @@ enum ClipSearch {
             }
         }
 
-        // Folded once for the whole search rather than once per candidate per term.
-        let preparedTerms = query.textTerms.map {
-            PreparedTerm(term: $0, normalized: ClipSearchIndex.normalise($0.value))
+        let preparedTerms = query.textTerms.map(PreparedTerm.init)
+        let preparedAppTerms = query.appTerms.map {
+            PreparedAppTerm(term: $0, asciiNeedle: foldedASCIINeedle($0.value))
         }
 
         var ranked: [RankedRecord] = []
         ranked.reserveCapacity(candidateIDs?.count ?? snapshot.records.count)
         var contexts: [UUID: String] = [:]
         var explanations: [UUID: [ClipSearchMatchExplanation]] = [:]
+        var dpPrev: [Int] = []
+        var dpCurr: [Int] = []
+        var tokenBytes: [UInt8] = []
+        tokenBytes.reserveCapacity(64)
 
         for (originalIndex, record) in snapshot.records.enumerated() {
             if originalIndex.isMultiple(of: 64), request.cancellation?.isCancelled == true {
@@ -1509,19 +2155,28 @@ enum ClipSearch {
                 )
             }
             if let candidateIDs, !candidateIDs.contains(record.id) { continue }
-            guard metadataMatches(record, query: query, queuedIDs: snapshot.queuedIDs) else { continue }
-            let entry = snapshot.index[record.id]
-            guard let relevance = relevance(
-                record: record, entry: entry, query: query, textTerms: preparedTerms
+            guard metadataMatches(
+                record, query: query, appTerms: preparedAppTerms, queuedIDs: snapshot.queuedIDs
             ) else { continue }
+            let entry = snapshot.index[record.id]
+            let outcome = relevance(
+                record: record, entry: entry, appTerms: preparedAppTerms,
+                textTerms: preparedTerms, cancellation: request.cancellation,
+                dpPrev: &dpPrev, dpCurr: &dpCurr, tokenBytes: &tokenBytes
+            )
+            if outcome.cancelled {
+                return ClipSearchOutcome(
+                    records: [], terms: query.highlightTerms, contexts: [:], cancelled: true
+                )
+            }
+            guard let relevance = outcome.value else { continue }
             ranked.append(RankedRecord(
                 record: record, score: relevance.score, originalIndex: originalIndex
             ))
             if !relevance.explanations.isEmpty { explanations[record.id] = relevance.explanations }
 
             if let entry,
-               let hidden = query.highlightTerms.first(where: { !contains(record.preview, $0) }),
-               let hit = firstRange(of: hidden, in: entry.text),
+               let hit = relevance.hiddenContextRange,
                let snippet = context(in: entry.text, around: hit) {
                 contexts[record.id] = snippet
             }
@@ -1543,7 +2198,8 @@ enum ClipSearch {
     }
 
     private static func metadataMatches(
-        _ record: ClipRecord, query: ClipQuery, queuedIDs: Set<UUID>
+        _ record: ClipRecord, query: ClipQuery, appTerms: [PreparedAppTerm],
+        queuedIDs: Set<UUID>
     ) -> Bool {
         if !query.kinds.isEmpty, !query.kinds.contains(record.kind) { return false }
         if query.excludedKinds.contains(record.kind) { return false }
@@ -1553,114 +2209,368 @@ enum ClipSearch {
         if let queued = query.queued, queuedIDs.contains(record.id) != queued { return false }
 
         let source = record.sourceName ?? ""
-        for term in query.appTerms {
-            let hit = contains(source, term.value)
-            if hit == term.negated { return false }
+        for prepared in appTerms {
+            let hit = firstRange(
+                of: prepared.term.value, foldedASCII: prepared.asciiNeedle, in: source
+            ) != nil
+            if hit == prepared.term.negated { return false }
         }
         return true
     }
 
     private static func relevance(
-        record: ClipRecord, entry: ClipSearchEntry?, query: ClipQuery,
-        textTerms: [PreparedTerm]
-    ) -> Relevance? {
+        record: ClipRecord, entry: ClipSearchEntry?, appTerms: [PreparedAppTerm],
+        textTerms: [PreparedTerm], cancellation: ClipSearchCancellationToken?,
+        dpPrev: inout [Int], dpCurr: inout [Int], tokenBytes: inout [UInt8]
+    ) -> (value: Relevance?, cancelled: Bool) {
         var score = 0
         var explanations: [ClipSearchMatchExplanation] = []
         var normalized = NormalizedRecord(record: record, entry: entry)
+        var capturedFirstHiddenTerm = false
+        var hiddenContextRange: Range<String.Index>?
+
         for prepared in textTerms {
             let term = prepared.term
-            let match = matchQuality(
-                normalized: &normalized, term: term.value,
-                normalizedTerm: prepared.normalized
+            let matched = matchQuality(
+                normalized: &normalized, prepared: prepared,
+                cancellation: cancellation,
+                dpPrev: &dpPrev, dpCurr: &dpCurr, tokenBytes: &tokenBytes
             )
+            if matched.cancelled { return (nil, true) }
             if term.negated {
-                if match != nil { return nil }
+                if matched.result != nil { return (nil, false) }
             } else {
-                guard var match else { return nil }
+                guard var match = matched.result else { return (nil, false) }
                 if term.phrase { match.explanation.kind = .phrase }
                 score += match.score + (term.phrase ? 25 : 0)
                 explanations.append(match.explanation)
+                if !capturedFirstHiddenTerm, !match.matchedInPreview {
+                    capturedFirstHiddenTerm = true
+                    if let range = match.entryRange {
+                        hiddenContextRange = range
+                    } else if !match.checkedEntryLiteral, let entry {
+                        hiddenContextRange = firstRange(
+                            of: term.value, foldedASCII: prepared.asciiNeedle, in: entry.text
+                        )
+                    }
+                }
             }
         }
-        for term in query.appTerms where !term.negated {
+        for prepared in appTerms where !prepared.term.negated {
             if let source = record.sourceName,
-               let range = firstRange(of: term.value, in: source) {
+               let range = firstRange(
+                   of: prepared.term.value, foldedASCII: prepared.asciiNeedle, in: source
+               ) {
                 score += 35
                 explanations.append(ClipSearchMatchExplanation(
-                    term: term.value, kind: .source,
+                    term: prepared.term.value, kind: .source,
                     utf16Range: NSRange(range, in: source), matchedText: source
                 ))
             }
         }
         if record.pinned { score += 2 }
-        return Relevance(score: score, explanations: explanations)
+        return (
+            Relevance(
+                score: score, explanations: explanations,
+                hiddenContextRange: hiddenContextRange
+            ),
+            false
+        )
     }
 
     private static func matchQuality(
-        normalized: inout NormalizedRecord, term: String, normalizedTerm: String
-    ) -> (score: Int, explanation: ClipSearchMatchExplanation)? {
+        normalized: inout NormalizedRecord, prepared: PreparedTerm,
+        cancellation: ClipSearchCancellationToken?,
+        dpPrev: inout [Int], dpCurr: inout [Int], tokenBytes: inout [UInt8]
+    ) -> (result: MatchResult?, cancelled: Bool) {
         let record = normalized.record
         let entry = normalized.entry
-        let preview = normalized.preview()
-        func literal(
-            score: Int, kind: ClipSearchMatchKind, source: String
-        ) -> (Int, ClipSearchMatchExplanation)? {
-            guard let range = firstRange(of: term, in: source) else { return nil }
-            return (score, ClipSearchMatchExplanation(
-                term: term, kind: kind, utf16Range: NSRange(range, in: source),
-                matchedText: String(source[range])
-            ))
+        let term = prepared.term.value
+
+        if let range = firstRange(of: term, foldedASCII: prepared.asciiNeedle, in: record.preview) {
+            let score: Int
+            let kind: ClipSearchMatchKind
+            if range.lowerBound == record.preview.startIndex {
+                if range.upperBound == record.preview.endIndex {
+                    score = 160
+                    kind = .exact
+                } else {
+                    score = 135
+                    kind = .prefix
+                }
+            } else {
+                score = 120
+                kind = .substring
+            }
+            return (
+                MatchResult(
+                    score: score,
+                    explanation: ClipSearchMatchExplanation(
+                        term: term, kind: kind,
+                        utf16Range: NSRange(range, in: record.preview),
+                        matchedText: String(record.preview[range])
+                    ),
+                    matchedInPreview: true,
+                    entryRange: nil,
+                    checkedEntryLiteral: false
+                ),
+                false
+            )
         }
-        if preview == normalizedTerm { return literal(score: 160, kind: .exact, source: record.preview) }
-        if preview.hasPrefix(normalizedTerm) { return literal(score: 135, kind: .prefix, source: record.preview) }
-        if preview.contains(normalizedTerm) { return literal(score: 120, kind: .substring, source: record.preview) }
-        if let source = normalized.sourceName(),
-           source.contains(normalizedTerm), let original = record.sourceName {
-            return literal(score: 100, kind: .source, source: original)
+
+        if let original = record.sourceName, !original.isEmpty,
+           let range = firstRange(of: term, foldedASCII: prepared.asciiNeedle, in: original) {
+            return (
+                MatchResult(
+                    score: 100,
+                    explanation: ClipSearchMatchExplanation(
+                        term: term, kind: .source,
+                        utf16Range: NSRange(range, in: original),
+                        matchedText: String(original[range])
+                    ),
+                    matchedInPreview: false,
+                    entryRange: nil,
+                    checkedEntryLiteral: false
+                ),
+                false
+            )
         }
-        if let entry {
-            // The verifier used to normalise the entire 32KiB body and then ask
-            // `literal` to scan it a second time. One case/diacritic-insensitive range
-            // is the exact same predicate and preserves the original UTF-16 range.
-            if let range = firstRange(of: term, in: entry.text) {
-                return (90, ClipSearchMatchExplanation(
-                    term: term, kind: .substring, utf16Range: NSRange(range, in: entry.text),
-                    matchedText: String(entry.text[range])
-                ))
+
+        guard let entry else { return (nil, false) }
+
+        // If `entry.text` shares storage or matches `record.preview`, we already know
+        // `firstRange` returned nil above and can skip rescanning it.
+        if entry.text != record.preview,
+           let range = firstRange(of: term, foldedASCII: prepared.asciiNeedle, in: entry.text) {
+            return (
+                MatchResult(
+                    score: 90,
+                    explanation: ClipSearchMatchExplanation(
+                        term: term, kind: .substring,
+                        utf16Range: NSRange(range, in: entry.text),
+                        matchedText: String(entry.text[range])
+                    ),
+                    matchedInPreview: false,
+                    entryRange: range,
+                    checkedEntryLiteral: true
+                ),
+                false
+            )
+        }
+
+        if prepared.isLatinOnly {
+            if !entry.pinyin.isEmpty, entry.pinyin.contains(prepared.normalized) {
+                return (
+                    MatchResult(
+                        score: 82,
+                        explanation: ClipSearchMatchExplanation(
+                            term: term, kind: .pinyin, utf16Range: nil,
+                            matchedText: entry.pinyin
+                        ),
+                        matchedInPreview: false,
+                        entryRange: nil,
+                        checkedEntryLiteral: true
+                    ),
+                    false
+                )
             }
-            if !entry.pinyin.isEmpty, entry.pinyin.contains(normalizedTerm) {
-                return (82, ClipSearchMatchExplanation(
-                    term: term, kind: .pinyin, utf16Range: nil,
-                    matchedText: entry.pinyin
-                ))
-            }
-            if !entry.initials.isEmpty, entry.initials.contains(normalizedTerm) {
-                return (78, ClipSearchMatchExplanation(
-                    term: term, kind: .initials, utf16Range: nil,
-                    matchedText: entry.initials
-                ))
-            }
-            let queryTokens = lexicalTerms(normalizedTerm)
-            // Multi-token values (URLs, identifiers and quoted literals) have meaningful
-            // separator/adjacency semantics. Treating any constituent as fuzzy turns
-            // `unique_219_349` into a hit for every document containing `unique`.
-            guard queryTokens.count == 1 else { return nil }
-            let query = queryTokens[0]
-            let allowed = ClipSearchIndex.fuzzyAllowance(for: query)
-            // Identifiers, URLs, numeric values and short terms are literal-only. Do not
-            // allocate thousands of source tokens when fuzzy matching is impossible.
-            guard allowed > 0, let normalizedText = normalized.entryText() else { return nil }
-            let sourceTokens = lexicalTerms(normalizedText)
-            if let matched = sourceTokens.first(where: {
-                abs($0.count - query.count) <= allowed
-                    && ClipSearchIndex.editDistance($0, query, limit: allowed) <= allowed
-            }) {
-                return (55, ClipSearchMatchExplanation(
-                    term: term, kind: .fuzzy, utf16Range: nil, matchedText: matched
-                ))
+            if !entry.initials.isEmpty, entry.initials.contains(prepared.normalized) {
+                return (
+                    MatchResult(
+                        score: 78,
+                        explanation: ClipSearchMatchExplanation(
+                            term: term, kind: .initials, utf16Range: nil,
+                            matchedText: entry.initials
+                        ),
+                        matchedInPreview: false,
+                        entryRange: nil,
+                        checkedEntryLiteral: true
+                    ),
+                    false
+                )
             }
         }
-        return nil
+
+        let allowed = prepared.fuzzyAllowance
+        guard allowed > 0, prepared.fuzzyQueryToken != nil else { return (nil, false) }
+
+        if let queryASCII = prepared.fuzzyQueryASCII {
+            let asciiOutcome = streamASCIIFuzzyMatch(
+                in: entry.text, queryASCII: queryASCII, allowed: allowed,
+                cancellation: cancellation,
+                dpPrev: &dpPrev, dpCurr: &dpCurr, tokenBytes: &tokenBytes
+            )
+            switch asciiOutcome {
+            case .cancelled:
+                return (nil, true)
+            case .matched(let matchedText):
+                return (
+                    MatchResult(
+                        score: 55,
+                        explanation: ClipSearchMatchExplanation(
+                            term: term, kind: .fuzzy, utf16Range: nil,
+                            matchedText: matchedText
+                        ),
+                        matchedInPreview: false,
+                        entryRange: nil,
+                        checkedEntryLiteral: true
+                    ),
+                    false
+                )
+            case .noMatch:
+                return (nil, false)
+            case .needsUnicode:
+                break
+            }
+        }
+
+        guard let normalizedText = normalized.entryText() else { return (nil, false) }
+        let unicodeOutcome = streamUnicodeFuzzyMatch(
+            in: normalizedText, queryChars: prepared.fuzzyQueryChars, allowed: allowed,
+            cancellation: cancellation, dpPrev: &dpPrev, dpCurr: &dpCurr
+        )
+        switch unicodeOutcome {
+        case .cancelled:
+            return (nil, true)
+        case .matched(let matchedText):
+            return (
+                MatchResult(
+                    score: 55,
+                    explanation: ClipSearchMatchExplanation(
+                        term: term, kind: .fuzzy, utf16Range: nil,
+                        matchedText: matchedText
+                    ),
+                    matchedInPreview: false,
+                    entryRange: nil,
+                    checkedEntryLiteral: true
+                ),
+                false
+            )
+        case .noMatch, .needsUnicode:
+            return (nil, false)
+        }
+    }
+
+    private enum FuzzyScanOutcome {
+        case matched(String)
+        case noMatch
+        case needsUnicode
+        case cancelled
+    }
+
+    /// Streams ASCII alphanumeric tokens directly over UTF-8 without allocating `[String]`
+    /// or calling ICU `normalise`. Falls back immediately if any byte `>= 0x80` is seen.
+    private static func streamASCIIFuzzyMatch(
+        in text: String, queryASCII: [UInt8], allowed: Int,
+        cancellation: ClipSearchCancellationToken?,
+        dpPrev: inout [Int], dpCurr: inout [Int], tokenBytes: inout [UInt8]
+    ) -> FuzzyScanOutcome {
+        let queryCount = queryASCII.count
+
+        func scan<S: Sequence>(
+            _ utf8: S, dpPrev: inout [Int], dpCurr: inout [Int], tokenBytes: inout [UInt8]
+        ) -> FuzzyScanOutcome where S.Element == UInt8 {
+            var checkedTokens = 0
+            tokenBytes.removeAll(keepingCapacity: true)
+            for raw in utf8 {
+                if raw >= 0x80 {
+                    tokenBytes.removeAll(keepingCapacity: true)
+                    return .needsUnicode
+                }
+                let lower = raw >= 65 && raw <= 90 ? raw + 32 : raw
+                if (lower >= 97 && lower <= 122) || (lower >= 48 && lower <= 57) {
+                    tokenBytes.append(lower)
+                } else if !tokenBytes.isEmpty {
+                    checkedTokens += 1
+                    if checkedTokens.isMultiple(of: 256), cancellation?.isCancelled == true {
+                        tokenBytes.removeAll(keepingCapacity: true)
+                        return .cancelled
+                    }
+                    if abs(tokenBytes.count - queryCount) <= allowed,
+                       ClipSearchIndex.editDistance(
+                           tokenBytes, queryASCII, limit: allowed,
+                           previous: &dpPrev, current: &dpCurr
+                       ) <= allowed {
+                        let matched = String(decoding: tokenBytes, as: UTF8.self)
+                        tokenBytes.removeAll(keepingCapacity: true)
+                        return .matched(matched)
+                    }
+                    tokenBytes.removeAll(keepingCapacity: true)
+                }
+            }
+            if !tokenBytes.isEmpty {
+                checkedTokens += 1
+                if checkedTokens.isMultiple(of: 256), cancellation?.isCancelled == true {
+                    tokenBytes.removeAll(keepingCapacity: true)
+                    return .cancelled
+                }
+                if abs(tokenBytes.count - queryCount) <= allowed,
+                   ClipSearchIndex.editDistance(
+                       tokenBytes, queryASCII, limit: allowed,
+                       previous: &dpPrev, current: &dpCurr
+                   ) <= allowed {
+                    let matched = String(decoding: tokenBytes, as: UTF8.self)
+                    tokenBytes.removeAll(keepingCapacity: true)
+                    return .matched(matched)
+                }
+                tokenBytes.removeAll(keepingCapacity: true)
+            }
+            return .noMatch
+        }
+
+        if let outcome = text.utf8.withContiguousStorageIfAvailable({ bytes in
+            scan(bytes, dpPrev: &dpPrev, dpCurr: &dpCurr, tokenBytes: &tokenBytes)
+        }) {
+            return outcome
+        }
+        return scan(text.utf8, dpPrev: &dpPrev, dpCurr: &dpCurr, tokenBytes: &tokenBytes)
+    }
+
+    /// Streams Unicode lexical tokens directly over a normalised `String` without
+    /// allocating a `[String]` array for all tokens in a 32KiB body.
+    private static func streamUnicodeFuzzyMatch(
+        in text: String, queryChars: [Character], allowed: Int,
+        cancellation: ClipSearchCancellationToken?,
+        dpPrev: inout [Int], dpCurr: inout [Int]
+    ) -> FuzzyScanOutcome {
+        let queryCount = queryChars.count
+        var tokenChars: [Character] = []
+        tokenChars.reserveCapacity(32)
+        var checkedTokens = 0
+
+        func evaluateToken(
+            _ tokenChars: inout [Character], dpPrev: inout [Int], dpCurr: inout [Int]
+        ) -> FuzzyScanOutcome? {
+            guard !tokenChars.isEmpty else { return nil }
+            checkedTokens += 1
+            if checkedTokens.isMultiple(of: 256), cancellation?.isCancelled == true {
+                return .cancelled
+            }
+            if abs(tokenChars.count - queryCount) <= allowed,
+               ClipSearchIndex.editDistance(
+                   tokenChars, queryChars, limit: allowed,
+                   previous: &dpPrev, current: &dpCurr
+               ) <= allowed {
+                return .matched(String(tokenChars))
+            }
+            tokenChars.removeAll(keepingCapacity: true)
+            return nil
+        }
+
+        for character in text {
+            if character.isLetter || character.isNumber {
+                tokenChars.append(character)
+            } else if !tokenChars.isEmpty {
+                if let outcome = evaluateToken(&tokenChars, dpPrev: &dpPrev, dpCurr: &dpCurr) {
+                    return outcome
+                }
+            }
+        }
+        if !tokenChars.isEmpty,
+           let outcome = evaluateToken(&tokenChars, dpPrev: &dpPrev, dpCurr: &dpCurr) {
+            return outcome
+        }
+        return .noMatch
     }
 
     private static func lexicalTerms(_ text: String) -> [String] {

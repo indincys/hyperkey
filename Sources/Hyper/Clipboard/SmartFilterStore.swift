@@ -46,12 +46,11 @@ struct SmartFilterStore: Equatable, Sendable {
 
     func validated() throws -> SmartFilterStore {
         var names = Set<String>()
+        names.reserveCapacity(filters.count)
         for filter in filters {
             let name = filter.name.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !name.isEmpty, name.count <= 80 else { throw Failure.invalidName }
-            let folded = name.folding(
-                options: [.caseInsensitive, .diacriticInsensitive], locale: .current
-            )
+            let folded = ClipSearchIndex.normalise(name)
             guard names.insert(folded).inserted else { throw Failure.duplicateName }
             do { _ = try ClipQueryParser.parse(filter.query) }
             catch { throw Failure.invalidQuery(error.localizedDescription) }

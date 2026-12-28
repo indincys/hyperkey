@@ -54,6 +54,8 @@ final class ClipStore {
     /// Injectable so tests can run against a temporary directory instead of the real
     /// history.
     private let root: URL
+    private let canonicalRootPath: String
+    private let canonicalRootPrefix: String
     private let vault: ClipboardVault
 
     private var indexURL: URL { root.appendingPathComponent("index.json") }
@@ -163,7 +165,7 @@ final class ClipStore {
     private var searchSegmentEpochs: [Int: UInt64] = [:]
     private var pendingSearchSegmentSlots: Set<Int> = []
     private var pendingSearchSegmentIndex: ClipSearchIndex?
-    private var isSearchSegmentWorkerScheduled = false
+    private var searchSegmentWorkItem: DispatchWorkItem?
     /// False while startup has only previews and any launch-window captures. During
     /// that short interval callers receive no inverted index and use the complete
     /// linear verifier, preserving the pre-index guarantee that search never goes blank.
@@ -302,17 +304,19 @@ final class ClipStore {
         loadQueue: DispatchQueue? = nil,
         migrationFault: MigrationFaultInjection? = nil
     ) {
-        self.root = root.standardizedFileURL.resolvingSymlinksInPath()
+        let resolvedRoot = root.standardizedFileURL.resolvingSymlinksInPath()
+        self.root = resolvedRoot
+        let rootPath = resolvedRoot.path
+        self.canonicalRootPath = rootPath
+        self.canonicalRootPrefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
         if let vault {
             self.vault = vault
-        } else if root.standardizedFileURL.resolvingSymlinksInPath()
+        } else if resolvedRoot
                     == Self.directory.standardizedFileURL.resolvingSymlinksInPath() {
             self.vault = ClipboardVault()
         } else {
             self.vault = ClipboardVault(
-                provider: EphemeralClipboardVaultKeyProvider(
-                    scope: root.standardizedFileURL.resolvingSymlinksInPath().path
-                )
+                provider: EphemeralClipboardVaultKeyProvider(scope: rootPath)
             )
         }
         self.io = ioQueue ?? DispatchQueue(
@@ -322,7 +326,7 @@ final class ClipStore {
             label: "com.indincys.hyper.clipstore.load", qos: .utility
         )
         self.migrationFault = migrationFault
-        let layout = Self.inspectLibrary(at: self.root)
+        let layout = Self.inspectLibrary(at: self.root, collectLooseModes: true)
         let access = self.vault.prepare(library: layout.disposition)
         if case let .readOnlyRecovery(reason) = access {
             log.error("clipboard vault unavailable at launch reason=\(reason.rawValue, privacy: .public)")
@@ -355,10 +359,12 @@ final class ClipStore {
             isLayoutVerifiedFreeOfForeignPayloads =
                 migrated || layout.isVerifiedFreeOfForeignPayloads
         }
-        loadIndex(verifyLayout: self.vault.isReady && layout.isQuickInspection)
-        // Queued behind the index read on purpose: the permission repair is a walk over
-        // the whole library, and nothing the user can see is waiting for it.
-        if self.vault.isReady { scheduleFileModeMaintenance() }
+        let initialLooseModePaths = (self.vault.isReady && !migrated && !layout.isQuickInspection)
+            ? layout.looseModePaths : []
+        loadIndex(
+            verifyLayout: self.vault.isReady && layout.isQuickInspection,
+            initialLooseModePaths: initialLooseModePaths
+        )
     }
 
     /// Runs `body` on the main thread once the index is in memory — immediately if it
@@ -402,48 +408,30 @@ final class ClipStore {
         }
     }
 
-    /// Repairs file modes off the launch path, and only where they are actually wrong.
-    ///
-    /// Directory modes stay synchronous above: there are seven of them, and the root's
-    /// 0700 is what actually keeps another account out of the tree. Per-file 0600 is a
-    /// repair for bytes written by an older build — everything this build writes is
-    /// created 0600 by `secureAtomicWrite` — so it has no business running on the main
-    /// thread, and a `stat` before the `chmod` turns the steady state into a read-only
-    /// walk instead of one write syscall per file in the history.
-    private func scheduleFileModeMaintenance() {
-        let root = self.root
-        loadQueue.async { [weak self, log] in
-            // Queued behind the deferred layout verification. If that turned the launch
-            // into read-only recovery, the tree is evidence and not even its modes are
-            // ours to change.
-            guard let self, self.vault.isReady else { return }
-            let fm = FileManager.default
-            guard let enumerator = fm.enumerator(at: root, includingPropertiesForKeys: nil)
-            else { return }
-            var repaired = 0
-            for case let url as URL in enumerator {
-                // One `lstat` decides both questions — regular file, and already 0600 —
-                // and never follows a symlink. `attributesOfItem` would answer the same
-                // thing by building a whole attribute dictionary per file, which costs
-                // more than the `chmod` this is trying to avoid.
-                var info = stat()
-                guard lstat(url.path, &info) == 0,
-                      (info.st_mode & S_IFMT) == S_IFREG,
-                      (info.st_mode & 0o7777) != 0o600
-                else { continue }
-                do {
-                    try fm.setAttributes(
-                        [.posixPermissions: NSNumber(value: Int16(0o600))],
-                        ofItemAtPath: url.path
-                    )
+    /// Tightens only regular files collected with non-0600 modes during the single-pass
+    /// POSIX layout walk. Called on `loadQueue` strictly after verification succeeded, so
+    /// a read-only recovery tree is never touched and healthy launches perform zero extra
+    /// syscalls.
+    private func repairFileModes(_ paths: [String]) {
+        guard !paths.isEmpty, vault.isReady else { return }
+        var repaired = 0
+        for path in paths {
+            let fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+            guard fd >= 0 else { continue }
+            var info = stat()
+            if fstat(fd, &info) == 0,
+               (info.st_mode & S_IFMT) == S_IFREG,
+               (info.st_mode & 0o7777) != 0o600 {
+                if fchmod(fd, mode_t(0o600)) == 0 {
                     repaired += 1
-                } catch {
-                    log.error("cannot enforce clipboard file permissions at \(url.path, privacy: .public): \(error.localizedDescription, privacy: .public)")
+                } else {
+                    log.error("cannot enforce clipboard file permissions at \(path, privacy: .public): errno \(errno)")
                 }
             }
-            if repaired > 0 {
-                log.info("clipboard vault tightened \(repaired) file permissions")
-            }
+            _ = close(fd)
+        }
+        if repaired > 0 {
+            log.info("clipboard vault tightened \(repaired) file permissions")
         }
     }
 
@@ -499,9 +487,12 @@ final class ClipStore {
     }
 
     private struct LibraryInspection {
-        /// Every regular file below the root. Collected only by the full walk; a quick
-        /// inspection leaves it empty and says so through `isQuickInspection`.
+        /// Every regular file below the root. Collected only when `collectFiles == true`;
+        /// the deferred launch walk skips URL materialisation completely.
         var files: [URL] = []
+        /// Regular files below the root whose POSIX mode is not 0600, collected in the
+        /// same single POSIX pass when `collectLooseModes == true`.
+        var looseModePaths: [String] = []
         /// True when the layout was decided from `index.json` alone. Nothing below the
         /// root has been looked at, so this inspection proves only that the index is a
         /// v2 envelope — the rest of the tree still owes a walk.
@@ -545,77 +536,178 @@ final class ClipStore {
         }
     }
 
-    /// Reads only the envelope header during launch. A library may contain screenshots
-    /// tens of megabytes large; deciding whether migration is needed must not duplicate
-    /// all of them in memory.
-    private static func inspectLibrary(at root: URL, fullScan: Bool = false) -> LibraryInspection {
+    @inline(__always)
+    private static func direntName(_ entry: UnsafeMutablePointer<dirent>) -> String {
+        let nameOffset = MemoryLayout<dirent>.offset(of: \.d_name)!
+        let ptr = UnsafeRawPointer(entry).advanced(by: nameOffset)
+            .assumingMemoryBound(to: CChar.self)
+        return String(cString: ptr)
+    }
+
+    /// Reads up to 37 header bytes from `fd` into `buffer`, retrying `EINTR`.
+    @inline(__always)
+    private static func readHeaderBytes(
+        from fd: Int32, into buffer: UnsafeMutablePointer<UInt8>, maxCount: Int = 37
+    ) -> Int {
+        var total = 0
+        while total < maxCount {
+            let n = Darwin.read(fd, buffer.advanced(by: total), maxCount - total)
+            if n > 0 {
+                total += n
+            } else if n == 0 {
+                break
+            } else if errno == EINTR {
+                continue
+            } else {
+                return -1
+            }
+        }
+        return total
+    }
+
+    /// Single-pass POSIX walk over the library tree. Reads only the 37-byte envelope
+    /// header for protected files, rejects symlinks via `d_type`/`lstat`/`O_NOFOLLOW`,
+    /// and optionally collects loose-mode paths in the exact same walk so launch never
+    /// traverses the tree twice or allocates `NSURL`/`FileHandle`/`NSDictionary` objects.
+    private static func inspectLibrary(
+        at root: URL, fullScan: Bool = false,
+        collectFiles: Bool = true, collectLooseModes: Bool = false
+    ) -> LibraryInspection {
         var result = LibraryInspection()
         if !fullScan, let quick = quickInspectIndex(at: root) { return quick }
-        guard FileManager.default.fileExists(atPath: root.path),
-              let enumerator = FileManager.default.enumerator(
-                at: root,
-                includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey],
-                options: [.skipsPackageDescendants]
-              )
+
+        let rootPath = root.path
+        var rootStat = stat()
+        guard lstat(rootPath, &rootStat) == 0,
+              (rootStat.st_mode & S_IFMT) == S_IFDIR
         else { return result }
 
-        for case let url as URL in enumerator {
-            let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
-            if values?.isSymbolicLink == true {
-                result.hasUnsafeEntry = true
-                enumerator.skipDescendants()
-                continue
-            }
-            guard values?.isRegularFile == true else { continue }
-            result.files.append(url)
-            guard let relative = relativePath(of: url, under: root),
-                  isVaultProtectedPath(relative) else { continue }
-            guard let handle = try? FileHandle(forReadingFrom: url) else {
+        let headerBuffer = UnsafeMutablePointer<UInt8>.allocate(capacity: 37)
+        defer { headerBuffer.deallocate() }
+
+        var stack: [(dirPath: String, relPrefix: String)] = [(rootPath, "")]
+        while let current = stack.popLast() {
+            guard let dir = opendir(current.dirPath) else {
                 result.hasUnsafeEntry = true
                 continue
             }
-            // v2 classification needs its fixed 11-byte header; v1 needs enough bytes
-            // to prove that a complete AES-GCM nonce/tag envelope could exist.
-            let header = try? handle.read(upToCount: 37)
-            try? handle.close()
-            if let header, ClipboardVault.isSealed(header) {
-                result.hasEncryptedV2 = true
-            } else if let header, ClipboardVault.isLegacyV1Sealed(header) {
-                result.hasEncryptedV1 = true
-            } else {
-                result.hasPlaintext = true
+            defer { closedir(dir) }
+            let pathPrefix = current.dirPath.hasSuffix("/")
+                ? current.dirPath : current.dirPath + "/"
+
+            while let entry = readdir(dir) {
+                let name = direntName(entry)
+                if name == "." || name == ".." { continue }
+                let childPath = pathPrefix + name
+                let relative = current.relPrefix.isEmpty ? name : current.relPrefix + "/" + name
+                let dtype = Int32(entry.pointee.d_type)
+
+                if dtype == DT_LNK {
+                    result.hasUnsafeEntry = true
+                    continue
+                }
+                if dtype == DT_DIR {
+                    stack.append((childPath, relative))
+                    continue
+                }
+
+                let isProtected = isVaultProtectedPath(relative)
+                if dtype == DT_REG || dtype == DT_UNKNOWN {
+                    if dtype == DT_UNKNOWN {
+                        var unknownInfo = stat()
+                        guard lstat(childPath, &unknownInfo) == 0 else {
+                            result.hasUnsafeEntry = true
+                            continue
+                        }
+                        let kind = unknownInfo.st_mode & S_IFMT
+                        if kind == S_IFLNK {
+                            result.hasUnsafeEntry = true
+                            continue
+                        }
+                        if kind == S_IFDIR {
+                            stack.append((childPath, relative))
+                            continue
+                        }
+                        guard kind == S_IFREG else { continue }
+                    }
+
+                    if isProtected {
+                        let fd = open(childPath, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+                        guard fd >= 0 else {
+                            result.hasUnsafeEntry = true
+                            continue
+                        }
+                        var info = stat()
+                        let statOK = fstat(fd, &info) == 0
+                        let isReg = statOK && (info.st_mode & S_IFMT) == S_IFREG
+                        let bytesRead = isReg ? readHeaderBytes(from: fd, into: headerBuffer) : -1
+                        _ = close(fd)
+
+                        guard statOK else {
+                            result.hasUnsafeEntry = true
+                            continue
+                        }
+                        guard isReg else { continue }
+                        if collectFiles {
+                            result.files.append(URL(fileURLWithPath: childPath))
+                        }
+                        if collectLooseModes && (info.st_mode & 0o7777) != 0o600 {
+                            result.looseModePaths.append(childPath)
+                        }
+                        guard bytesRead >= 0 else {
+                            result.hasUnsafeEntry = true
+                            continue
+                        }
+                        let header = Data(
+                            bytesNoCopy: headerBuffer, count: bytesRead, deallocator: .none
+                        )
+                        if ClipboardVault.isSealed(header) {
+                            result.hasEncryptedV2 = true
+                        } else if ClipboardVault.isLegacyV1Sealed(header) {
+                            result.hasEncryptedV1 = true
+                        } else {
+                            result.hasPlaintext = true
+                        }
+                    } else if collectFiles || collectLooseModes {
+                        var info = stat()
+                        guard lstat(childPath, &info) == 0 else { continue }
+                        let kind = info.st_mode & S_IFMT
+                        if kind == S_IFLNK {
+                            result.hasUnsafeEntry = true
+                            continue
+                        }
+                        guard kind == S_IFREG else { continue }
+                        if collectFiles {
+                            result.files.append(URL(fileURLWithPath: childPath))
+                        }
+                        if collectLooseModes && (info.st_mode & 0o7777) != 0o600 {
+                            result.looseModePaths.append(childPath)
+                        }
+                    }
+                }
             }
         }
         return result
     }
 
     /// Two `open`/`read`/`close` pairs instead of one per file in the library.
-    ///
-    /// The tree walk above exists to decide a single question at launch: which vault
-    /// generation wrote this library. Two files answer it for a healthy install, and
-    /// both have to agree before the walk is skipped:
-    ///
-    /// - `.vault-keycheck` exists. The sentinel is written once, by this build's own
-    ///   initialization, and it is what the key probe below authenticates against. Its
-    ///   absence means either a library older than the sentinel or a tree somebody has
-    ///   been editing, and both of those are exactly the cases where the complete walk
-    ///   earns its cost — including catching a v2 index sitting above a plaintext or
-    ///   legacy payload, which is `invalidOrMixed` and must stay read-only.
-    /// - `index.json` carries a v2 envelope header. It is written by the same
-    ///   authenticated writer as every other protected file, so it stands for them.
-    ///
-    /// Anything else — no sentinel, no index, a legacy or plaintext or unreadable one —
-    /// returns nil and the complete walk runs exactly as before, so migration,
-    /// mixed-layout detection and tamper evidence are untouched.
     private static func quickInspectIndex(at root: URL) -> LibraryInspection? {
-        guard FileManager.default.fileExists(
-            atPath: root.appendingPathComponent(keyCheckName).path
-        ) else { return nil }
-        let indexURL = root.appendingPathComponent("index.json")
-        guard let handle = try? FileHandle(forReadingFrom: indexURL) else { return nil }
-        let header = try? handle.read(upToCount: 37)
-        try? handle.close()
-        guard let header, ClipboardVault.isSealed(header) else { return nil }
+        let base = root.path.hasSuffix("/") ? root.path : root.path + "/"
+        var keyCheckStat = stat()
+        guard lstat(base + keyCheckName, &keyCheckStat) == 0,
+              (keyCheckStat.st_mode & S_IFMT) == S_IFREG
+        else { return nil }
+        let fd = open(base + "index.json", O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        guard fd >= 0 else { return nil }
+        var indexStat = stat()
+        let isReg = fstat(fd, &indexStat) == 0 && (indexStat.st_mode & S_IFMT) == S_IFREG
+        let headerBuffer = UnsafeMutablePointer<UInt8>.allocate(capacity: 37)
+        defer { headerBuffer.deallocate() }
+        let bytesRead = isReg ? readHeaderBytes(from: fd, into: headerBuffer) : -1
+        _ = close(fd)
+        guard isReg, bytesRead >= 0 else { return nil }
+        let header = Data(bytesNoCopy: headerBuffer, count: bytesRead, deallocator: .none)
+        guard ClipboardVault.isSealed(header) else { return nil }
         var result = LibraryInspection()
         result.hasEncryptedV2 = true
         result.isQuickInspection = true
@@ -899,6 +991,33 @@ final class ClipStore {
         return verifyEncryptedLibrary(at: encrypted) && verifySecureModes(at: encrypted)
     }
 
+    private func fastRelativePath(of child: URL) -> String? {
+        let path = child.path
+        guard path.hasPrefix(canonicalRootPrefix) else {
+            return Self.relativePath(of: child, under: root)
+        }
+        let tail = path[canonicalRootPrefix.endIndex...]
+        guard !tail.isEmpty, !tail.contains(".."), !tail.contains("//") else {
+            return Self.relativePath(of: child, under: root)
+        }
+        switch tail {
+        case "index.json", "index.json.backup", "index.transaction",
+             "smart-filters.json", ".vault-keycheck":
+            return String(tail)
+        default:
+            if let slash = tail.firstIndex(of: "/") {
+                let dir = tail[..<slash]
+                let rest = tail[tail.index(after: slash)...]
+                if !rest.isEmpty, rest != ".", rest != "..", !rest.contains("/"),
+                   (dir == "data" || dir == "thumbs" || dir == "search"
+                    || dir == "search-index" || dir == "pending" || dir == "tombstones") {
+                    return String(tail)
+                }
+            }
+            return Self.relativePath(of: child, under: root)
+        }
+    }
+
     private static func relativePath(of child: URL, under root: URL) -> String? {
         let base = root.standardizedFileURL.resolvingSymlinksInPath().pathComponents
         let leaf = child.standardizedFileURL.resolvingSymlinksInPath().pathComponents
@@ -975,34 +1094,72 @@ final class ClipStore {
     }
 
     private static func createSecureDirectory(at url: URL) throws {
+        let path = url.path
+        var info = stat()
+        if lstat(path, &info) == 0, (info.st_mode & S_IFMT) == S_IFDIR {
+            if (info.st_mode & 0o7777) != 0o700 {
+                guard Darwin.chmod(path, mode_t(0o700)) == 0 else {
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
+            }
+            return
+        }
         try FileManager.default.createDirectory(
             at: url,
             withIntermediateDirectories: true,
             attributes: [.posixPermissions: NSNumber(value: Int16(0o700))]
         )
-        try FileManager.default.setAttributes(
-            [.posixPermissions: NSNumber(value: Int16(0o700))], ofItemAtPath: url.path
-        )
+        guard Darwin.chmod(path, mode_t(0o700)) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
     }
 
-    /// The root plus every directory below it. Cheap, bounded by the fixed layout, and
-    /// the only half of the mode contract a launch has to establish before it returns.
+    /// Hardens `root` and any `recovery/` subdirectories on the main thread without
+    /// enumerating the thousands of leaf files under `data/`, `thumbs/`, `search/`,
+    /// `search-index/`, `pending/`, or `tombstones/` (whose directories `createDirectories`
+    /// already hardened).
     private static func secureExistingDirectoryModes(at root: URL) throws {
-        try FileManager.default.setAttributes(
-            [.posixPermissions: NSNumber(value: Int16(0o700))], ofItemAtPath: root.path
-        )
-        guard let enumerator = FileManager.default.enumerator(
-            at: root,
-            includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey]
-        ) else { return }
-        for case let url as URL in enumerator {
-            let values = try url.resourceValues(
-                forKeys: [.isDirectoryKey, .isSymbolicLinkKey]
-            )
-            guard values.isSymbolicLink != true, values.isDirectory == true else { continue }
-            try FileManager.default.setAttributes(
-                [.posixPermissions: NSNumber(value: Int16(0o700))], ofItemAtPath: url.path
-            )
+        let rootPath = root.path
+        var info = stat()
+        if lstat(rootPath, &info) == 0, (info.st_mode & S_IFMT) == S_IFDIR,
+           (info.st_mode & 0o7777) != 0o700 {
+            guard Darwin.chmod(rootPath, mode_t(0o700)) == 0 else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+        }
+        let recoveryPath = (rootPath.hasSuffix("/") ? rootPath : rootPath + "/") + "recovery"
+        var recInfo = stat()
+        guard lstat(recoveryPath, &recInfo) == 0,
+              (recInfo.st_mode & S_IFMT) == S_IFDIR
+        else { return }
+
+        var stack = [recoveryPath]
+        while let current = stack.popLast() {
+            var dirInfo = stat()
+            if lstat(current, &dirInfo) == 0, (dirInfo.st_mode & S_IFMT) == S_IFDIR,
+               (dirInfo.st_mode & 0o7777) != 0o700 {
+                guard Darwin.chmod(current, mode_t(0o700)) == 0 else {
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
+            }
+            guard let dir = opendir(current) else { continue }
+            defer { closedir(dir) }
+            let prefix = current.hasSuffix("/") ? current : current + "/"
+            while let entry = readdir(dir) {
+                let name = direntName(entry)
+                if name == "." || name == ".." { continue }
+                let dtype = Int32(entry.pointee.d_type)
+                if dtype == DT_LNK { continue }
+                let child = prefix + name
+                if dtype == DT_DIR {
+                    stack.append(child)
+                } else if dtype == DT_UNKNOWN {
+                    var childInfo = stat()
+                    if lstat(child, &childInfo) == 0, (childInfo.st_mode & S_IFMT) == S_IFDIR {
+                        stack.append(child)
+                    }
+                }
+            }
         }
     }
 
@@ -1034,60 +1191,179 @@ final class ClipStore {
         }
     }
 
-    /// Atomic writer whose temporary file contains ciphertext and starts life as 0600.
-    /// Foundation's `Data.write(.atomic)` does not expose the staged file's attributes,
-    /// so it cannot prove the staged-file part of the vault contract.
-    private static func secureAtomicWrite(_ ciphertext: Data, to url: URL) throws {
-        let parent = url.deletingLastPathComponent()
-        if !FileManager.default.fileExists(atPath: parent.path) {
-            try createSecureDirectory(at: parent)
-        }
-        let temporary = url.deletingLastPathComponent().appendingPathComponent(
-            ".hyper-vault-write-\(UUID().uuidString).tmp"
-        )
-        let fm = FileManager.default
-        guard fm.createFile(
-            atPath: temporary.path,
-            contents: nil,
-            attributes: [.posixPermissions: NSNumber(value: Int16(0o600))]
-        ) else { throw CocoaError(.fileWriteUnknown) }
-        do {
-            let handle = try FileHandle(forWritingTo: temporary)
-            try handle.write(contentsOf: ciphertext)
-            try handle.synchronize()
-            try handle.close()
-            if fm.fileExists(atPath: url.path) {
-                // `replaceItemAt` preserves the *original* item's metadata by default,
-                // so overwriting a file some earlier build (or somebody's editor) left
-                // at 0644 silently kept it there — the staged file's 0600 was thrown
-                // away. Ask for the new item's metadata, and then say it again with a
-                // chmod, because this is the one guarantee the vault contract rests on.
-                _ = try fm.replaceItemAt(
-                    url, withItemAt: temporary, options: [.usingNewMetadataOnly]
-                )
-            } else {
-                try fm.moveItem(at: temporary, to: url)
+    /// Atomic POSIX writer whose temporary file contains ciphertext, starts life as
+    /// 0600, and replaces the destination via `rename(2)` so overwriting a loose-mode
+    /// file always restores 0600 without Objective-C `FileHandle`/`replaceItemAt` overhead.
+    private static func secureAtomicWrite(
+        _ ciphertext: Data, to url: URL, durable: Bool = true
+    ) throws {
+        let destPath = url.path
+        let parentURL = url.deletingLastPathComponent()
+        let parentPath = parentURL.path
+        var parentInfo = stat()
+        if lstat(parentPath, &parentInfo) == 0 {
+            guard (parentInfo.st_mode & S_IFMT) == S_IFDIR else {
+                throw POSIXError(.ENOTDIR)
             }
-            try fm.setAttributes(
-                [.posixPermissions: NSNumber(value: Int16(0o600))], ofItemAtPath: url.path
-            )
+        } else if errno == ENOENT {
+            try createSecureDirectory(at: parentURL)
+        } else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        let tmpPrefix = parentPath.hasSuffix("/") ? parentPath : parentPath + "/"
+        let tmpPath = "\(tmpPrefix).hyper-vault-write-\(UUID().uuidString).tmp"
+        let fd = open(tmpPath, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, mode_t(0o600))
+        guard fd >= 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        var closed = false
+        do {
+            if fchmod(fd, mode_t(0o600)) != 0 {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+            try ciphertext.withUnsafeBytes { rawBuffer in
+                guard let base = rawBuffer.baseAddress else { return }
+                var written = 0
+                while written < rawBuffer.count {
+                    let n = Darwin.write(fd, base.advanced(by: written), rawBuffer.count - written)
+                    if n < 0 {
+                        if errno == EINTR { continue }
+                        throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                    }
+                    if n == 0 {
+                        throw POSIXError(.EIO)
+                    }
+                    written += n
+                }
+            }
+            if durable {
+                while fsync(fd) != 0 {
+                    if errno == EINTR { continue }
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
+            }
+            closed = true
+            if close(fd) != 0 && errno != EINTR {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+            if Darwin.rename(tmpPath, destPath) != 0 {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
         } catch {
-            try? fm.removeItem(at: temporary)
+            if !closed { _ = close(fd) }
+            _ = Darwin.unlink(tmpPath)
             throw error
         }
     }
 
+    /// Reads a confined regular file without following symlinks on either the parent
+    /// directory or leaf, and without blocking on FIFOs.
+    private static func readRegularFileData(at url: URL) throws -> Data {
+        let path = url.path
+        let parentPath = url.deletingLastPathComponent().path
+        var parentInfo = stat()
+        guard lstat(parentPath, &parentInfo) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .ENOENT)
+        }
+        guard (parentInfo.st_mode & S_IFMT) == S_IFDIR else {
+            throw POSIXError(.ENOTDIR)
+        }
+        let fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        guard fd >= 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        defer { _ = close(fd) }
+        var info = stat()
+        guard fstat(fd, &info) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        guard (info.st_mode & S_IFMT) == S_IFREG else {
+            throw POSIXError(.EINVAL)
+        }
+        let expectedSize = Int(clamping: max(0, info.st_size))
+        var data = Data(count: expectedSize)
+        var totalRead = 0
+        if expectedSize > 0 {
+            try data.withUnsafeMutableBytes { rawBuffer in
+                guard let base = rawBuffer.baseAddress else { return }
+                while totalRead < expectedSize {
+                    let n = Darwin.read(
+                        fd, base.advanced(by: totalRead), expectedSize - totalRead
+                    )
+                    if n > 0 {
+                        totalRead += n
+                    } else if n == 0 {
+                        break
+                    } else if errno == EINTR {
+                        continue
+                    } else {
+                        throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                    }
+                }
+            }
+            if totalRead < expectedSize {
+                data.count = totalRead
+                return data
+            }
+        }
+        var extraByte: UInt8 = 0
+        while true {
+            let n = withUnsafeMutableBytes(of: &extraByte) { rawBuffer -> Int in
+                guard let base = rawBuffer.baseAddress else { return 0 }
+                return Darwin.read(fd, base, 1)
+            }
+            if n == 0 {
+                return data
+            } else if n > 0 {
+                data.append(extraByte)
+                break
+            } else if errno == EINTR {
+                continue
+            } else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+        }
+        try withUnsafeTemporaryAllocation(of: UInt8.self, capacity: 4096) { chunk in
+            guard let base = chunk.baseAddress else { return }
+            while true {
+                let n = Darwin.read(fd, base, chunk.count)
+                if n > 0 {
+                    data.append(base, count: n)
+                } else if n == 0 {
+                    break
+                } else if errno == EINTR {
+                    continue
+                } else {
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
+            }
+        }
+        return data
+    }
+
     private func readProtectedData(at url: URL, revision: String? = nil) throws -> Data {
-        try readProtectedData(at: url, under: root, revision: revision)
+        guard let relative = fastRelativePath(of: url) else {
+            throw ClipboardVaultError.contextMismatch
+        }
+        let envelope = try Self.readRegularFileData(at: url)
+        return try vault.open(
+            envelope,
+            context: ClipboardVault.storageContext(
+                relativePath: relative, revision: revision
+            )
+        )
     }
 
     private func readProtectedData(
         at url: URL, under base: URL, revision: String? = nil
     ) throws -> Data {
-        let envelope = try Data(contentsOf: url, options: [.mappedIfSafe])
-        guard let relative = Self.relativePath(of: url, under: base) else {
+        let relative = (base.path == canonicalRootPath)
+            ? fastRelativePath(of: url)
+            : Self.relativePath(of: url, under: base)
+        guard let relative else {
             throw ClipboardVaultError.contextMismatch
         }
+        let envelope = try Self.readRegularFileData(at: url)
         return try vault.open(
             envelope,
             context: ClipboardVault.storageContext(
@@ -1097,7 +1373,7 @@ final class ClipStore {
     }
 
     private func writeProtectedData(
-        _ plaintext: Data, to url: URL, revision: String? = nil
+        _ plaintext: Data, to url: URL, durable: Bool = true, revision: String? = nil
     ) throws {
         guard vault.isReady else {
             let reason: ClipboardVaultRecoveryReason
@@ -1108,7 +1384,7 @@ final class ClipStore {
             }
             throw ClipboardVaultError.notReady(reason)
         }
-        guard let relative = Self.relativePath(of: url, under: root) else {
+        guard let relative = fastRelativePath(of: url) else {
             throw ClipboardVaultError.contextMismatch
         }
         try Self.secureAtomicWrite(
@@ -1118,7 +1394,8 @@ final class ClipStore {
                     relativePath: relative, revision: revision
                 )
             ),
-            to: url
+            to: url,
+            durable: durable
         )
     }
 
@@ -1173,6 +1450,7 @@ final class ClipStore {
                     completed.signal()
                     return
                 }
+                self.flushPendingSearchSegmentsOnIO()
                 result.set(self.writeIndexSnapshot(snapshot, epoch: epoch, token: token))
                 completed.signal()
             }
@@ -1223,7 +1501,9 @@ final class ClipStore {
     /// Nothing waits on this: capture works from the first moment, and the panel shows
     /// an empty list for the handful of milliseconds before `historyChanged` refreshes
     /// it. Everything that reads `records` at launch goes through `whenLoaded`.
-    private func loadIndex(verifyLayout: Bool = false) {
+    private func loadIndex(
+        verifyLayout: Bool = false, initialLooseModePaths: [String] = []
+    ) {
         guard vault.canDecrypt else {
             DispatchQueue.main.async { [weak self] in self?.finishReadOnlyLoad() }
             return
@@ -1234,9 +1514,13 @@ final class ClipStore {
             // mixed tree is evidence, and `readIndexAndRecoveryPayloads` is allowed to
             // move a damaged index into a recovery incident — which is exactly the kind
             // of rewriting that must not happen to a library somebody has been editing.
-            if verifyLayout, !self.verifyDeferredLayout() {
-                DispatchQueue.main.async { self.rejectInvalidLayout() }
-                return
+            var looseModePaths = initialLooseModePaths
+            if verifyLayout {
+                guard let deferredLoose = self.verifyDeferredLayout() else {
+                    DispatchQueue.main.async { self.rejectInvalidLayout() }
+                    return
+                }
+                looseModePaths = deferredLoose
             }
             let result = self.readIndexAndRecoveryPayloads()
             guard self.vault.canDecrypt else {
@@ -1247,6 +1531,9 @@ final class ClipStore {
                 if verifyLayout { self.isLayoutVerifiedFreeOfForeignPayloads = true }
                 self.adoptLoadedIndex(result)
             }
+            if !looseModePaths.isEmpty, self.vault.isReady {
+                self.repairFileModes(looseModePaths)
+            }
         }
     }
 
@@ -1255,13 +1542,20 @@ final class ClipStore {
     /// through — so a staging file caught halfway through `secureAtomicWrite` can never
     /// be mistaken for a plaintext one.
     ///
-    /// Returns whether the tree may be loaded. Called on `loadQueue` only.
-    private func verifyDeferredLayout() -> Bool {
-        let inspection = io.sync { Self.inspectLibrary(at: root, fullScan: true) }
-        guard inspection.hasForeignPayloadBytes else { return true }
-        vault.markProtectedLayoutInvalid()
-        log.error("clipboard layout verification found a non-v2 file; the library is read-only evidence")
-        return false
+    /// Returns loose-mode paths to tighten when the tree is valid, or `nil` when a
+    /// non-v2 protected file turns the launch into read-only recovery.
+    private func verifyDeferredLayout() -> [String]? {
+        let inspection = io.sync {
+            Self.inspectLibrary(
+                at: root, fullScan: true, collectFiles: false, collectLooseModes: true
+            )
+        }
+        guard !inspection.hasForeignPayloadBytes else {
+            vault.markProtectedLayoutInvalid()
+            log.error("clipboard layout verification found a non-v2 file; the library is read-only evidence")
+            return nil
+        }
+        return inspection.looseModePaths
     }
 
     /// Exactly what the synchronous walk produced before the fast path existed: nothing
@@ -1321,15 +1615,30 @@ final class ClipStore {
             }
         }
         if backupExists {
-            do { backup = try decodeIndex(at: backupIndexURL) }
-            catch {
+            do {
+                backup = try autoreleasepool {
+                    let backupPlaintext = try readProtectedData(at: backupIndexURL)
+                    let backupHash = ClipboardVault.plaintextHash(backupPlaintext)
+                    if let primary, backupHash == primary.plaintextHash {
+                        return primary
+                    }
+                    return try decodeIndexPayload(backupPlaintext, plaintextHash: backupHash)
+                }
+            } catch {
                 damaged.append(backupIndexURL)
                 log.error("clipboard backup index is unreadable: \(error.localizedDescription, privacy: .public)")
             }
         }
         if FileManager.default.fileExists(atPath: indexTransactionURL.path) {
-            do { transaction = try decodeIndex(at: indexTransactionURL) }
-            catch {
+            do {
+                transaction = try autoreleasepool {
+                    let txPlaintext = try readProtectedData(at: indexTransactionURL)
+                    let txHash = ClipboardVault.plaintextHash(txPlaintext)
+                    if let primary, txHash == primary.plaintextHash { return primary }
+                    if let backup, txHash == backup.plaintextHash { return backup }
+                    return try decodeIndexPayload(txPlaintext, plaintextHash: txHash)
+                }
+            } catch {
                 damaged.append(indexTransactionURL)
                 log.error("clipboard index transaction is unreadable: \(error.localizedDescription, privacy: .public)")
             }
@@ -1453,22 +1762,33 @@ final class ClipStore {
         return false
     }
 
-    private func decodeIndex(at url: URL, under base: URL? = nil) throws -> DecodedIndex {
-        let data = try readProtectedData(at: url, under: base ?? root)
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        if let envelope = try? decoder.decode(IndexEnvelope.self, from: data) {
+    private func decodeIndexPayload(
+        _ data: Data, plaintextHash: String? = nil
+    ) throws -> DecodedIndex {
+        try autoreleasepool {
+            let hash = plaintextHash ?? ClipboardVault.plaintextHash(data)
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .iso8601
+            if let envelope = try? decoder.decode(IndexEnvelope.self, from: data) {
+                return DecodedIndex(
+                    epoch: envelope.epoch,
+                    records: envelope.records,
+                    plaintextHash: hash
+                )
+            }
             return DecodedIndex(
-                epoch: envelope.epoch,
-                records: envelope.records,
-                plaintextHash: ClipboardVault.plaintextHash(data)
+                epoch: 0,
+                records: try decoder.decode([ClipRecord].self, from: data),
+                plaintextHash: hash
             )
         }
-        return DecodedIndex(
-            epoch: 0,
-            records: try decoder.decode([ClipRecord].self, from: data),
-            plaintextHash: ClipboardVault.plaintextHash(data)
-        )
+    }
+
+    private func decodeIndex(at url: URL, under base: URL? = nil) throws -> DecodedIndex {
+        try autoreleasepool {
+            let data = try readProtectedData(at: url, under: base ?? root)
+            return try decodeIndexPayload(data)
+        }
     }
 
     private func readPendingRecords() -> [UUID: PendingRecord] {
@@ -1689,39 +2009,42 @@ final class ClipStore {
         quarantineOrphans = load.requiresRecovery
 
         var recoveredCount = 0
-        var liveIDs = Set(records.map(\.id))
-        var liveDigests = Set(records.map(\.digest))
-        var indexByID: [UUID: Int] = [:]
-        for (index, record) in records.enumerated() { indexByID[record.id] = index }
-        for recovered in load.recoveredPayloads {
-            let digest = ClipPayloadCoder.digest(recovered.payload)
-            if let index = indexByID[recovered.id] {
-                guard records[index].digest != digest else { continue }
-                let existing = records[index]
-                var rebuilt = makeRecoveredRecord(recovered, digest: digest)
-                rebuilt.createdAt = existing.createdAt
-                rebuilt.sourceBundleID = existing.sourceBundleID
-                rebuilt.sourceName = existing.sourceName
-                rebuilt.pinned = existing.pinned
-                rebuilt.pinnedRank = existing.pinnedRank
-                liveDigests.remove(existing.digest)
-                liveDigests.insert(digest)
-                records[index] = rebuilt
+        if !load.recoveredPayloads.isEmpty {
+            var liveIDs = Set(records.map(\.id))
+            var liveDigests = Set(records.map(\.digest))
+            var indexByID: [UUID: Int] = [:]
+            indexByID.reserveCapacity(records.count)
+            for (index, record) in records.enumerated() { indexByID[record.id] = index }
+            for recovered in load.recoveredPayloads {
+                let digest = ClipPayloadCoder.digest(recovered.payload)
+                if let index = indexByID[recovered.id] {
+                    guard records[index].digest != digest else { continue }
+                    let existing = records[index]
+                    var rebuilt = makeRecoveredRecord(recovered, digest: digest)
+                    rebuilt.createdAt = existing.createdAt
+                    rebuilt.sourceBundleID = existing.sourceBundleID
+                    rebuilt.sourceName = existing.sourceName
+                    rebuilt.pinned = existing.pinned
+                    rebuilt.pinnedRank = existing.pinnedRank
+                    liveDigests.remove(existing.digest)
+                    liveDigests.insert(digest)
+                    records[index] = rebuilt
+                    refreshRecoveredSearch(for: rebuilt, payload: recovered.payload)
+                    recoveredCount += 1
+                    continue
+                }
+                guard !liveIDs.contains(recovered.id) else { continue }
+                guard !liveDigests.contains(digest) else { continue }
+                let rebuilt = makeRecoveredRecord(recovered, digest: digest)
+                records.append(rebuilt)
                 refreshRecoveredSearch(for: rebuilt, payload: recovered.payload)
+                indexByID[recovered.id] = records.count - 1
+                liveIDs.insert(recovered.id)
+                liveDigests.insert(digest)
                 recoveredCount += 1
-                continue
             }
-            guard !liveIDs.contains(recovered.id) else { continue }
-            guard !liveDigests.contains(digest) else { continue }
-            let rebuilt = makeRecoveredRecord(recovered, digest: digest)
-            records.append(rebuilt)
-            refreshRecoveredSearch(for: rebuilt, payload: recovered.payload)
-            indexByID[recovered.id] = records.count - 1
-            liveIDs.insert(recovered.id)
-            liveDigests.insert(digest)
-            recoveredCount += 1
+            if recoveredCount > 0 { sortRecords() }
         }
-        if recoveredCount > 0 { sortRecords() }
 
         // Before anything reads the band: the panel, a reorder and the next flush all
         // expect every pin to carry a rank, and this is the one moment a history written
@@ -1747,7 +2070,10 @@ final class ClipStore {
             }
         } else {
             let loadedEpoch = indexEpoch
-            io.sync { lastCommittedEpoch = max(lastCommittedEpoch, loadedEpoch) }
+            io.async { [weak self] in
+                guard let self else { return }
+                self.lastCommittedEpoch = max(self.lastCommittedEpoch, loadedEpoch)
+            }
         }
 
         isLoaded = true
@@ -1857,16 +2183,21 @@ final class ClipStore {
         let url = searchTextURL(record.id)
         let data: Data?
         if let text = searchText(kind: record.kind, payload: payload),
-           let entry = ClipSearch.makeEntry(text: text) {
+           let built = ClipSearch.makeEntry(text: text) {
+            let entry = built.text == record.preview
+                ? ClipSearchEntry(text: record.preview, pinyin: built.pinyin, initials: built.initials)
+                : built
             searchIndex[record.id] = entry
             invertedSearchIndex.upsert(record: record, entry: entry)
             data = Data(entry.text.utf8)
+            scheduleSearchSegmentWrite(ClipSearchIndex.slot(for: record.id))
         } else {
             searchIndex[record.id] = nil
-            invertedSearchIndex.remove(record.id)
+            if invertedSearchIndex.remove(record.id) {
+                scheduleSearchSegmentWrite(ClipSearchIndex.slot(for: record.id))
+            }
             data = nil
         }
-        scheduleSearchSegmentWrite(ClipSearchIndex.slot(for: record.id))
 
         io.async { [weak self, log] in
             guard let self, self.vault.isReady else { return }
@@ -1874,8 +2205,7 @@ final class ClipStore {
                 if let data {
                     try self.writeProtectedData(data, to: url)
                 } else {
-                    let fm = FileManager.default
-                    if fm.fileExists(atPath: url.path) { try fm.removeItem(at: url) }
+                    Self.unlinkIfPresent(url.path, log: log)
                 }
             } catch {
                 log.error("recovered search text write failed for \(record.id.uuidString, privacy: .public): \(error.localizedDescription, privacy: .public)")
@@ -1970,15 +2300,14 @@ final class ClipStore {
         return (adopted, dirtySlots)
     }
 
-    /// Reads the sidecar text for every record in the background, building it from the
-    /// payload for anything recorded before this existed. Nothing waits on it: until it
-    /// lands, `search` falls back to previews and source names, which is exactly what
-    /// the previous version did — so a large history opens the panel just as fast.
+    /// Reads the sidecar text for every non-image record in the background, streaming
+    /// slot by slot so persisted v6 segments supply cached `(pinyin, initials)` (skipping
+    /// ICU `CFStringTransform` on warm/cold launch) and healthy slots survive single-slot
+    /// staleness without triggering a full 16-slot rebuild.
     private func loadSearchIndex() {
         isInvertedSearchReady = false
         let recordSnapshot = records
-        let ids = recordSnapshot.map(\.id)
-        guard !ids.isEmpty else {
+        guard !recordSnapshot.isEmpty else {
             invertedSearchIndex = .empty
             isInvertedSearchReady = true
             onSearchIndexLoaded?()
@@ -1988,69 +2317,192 @@ final class ClipStore {
         // weak store is retained only while an authenticated read/write is in progress.
         let searchDir = searchDirectory
         let dataDir = dataDirectory
+        let searchIndexDir = searchIndexDirectory
         let textURL = { (id: UUID) in searchDir.appendingPathComponent("\(id.uuidString).txt") }
         let payloadURL = { (id: UUID) in dataDir.appendingPathComponent("\(id.uuidString).plist") }
         let segmentURL = { (slot: Int) in
-            self.searchIndexDirectory.appendingPathComponent(
-                String(format: "segment-%02d.json", slot)
-            )
+            searchIndexDir.appendingPathComponent(String(format: "segment-%02d.json", slot))
         }
 
         loadQueue.async { [weak self, log] in
             guard let self, self.vault.isReady else { return }
-            var loaded: [UUID: ClipSearchEntry] = [:]
-            var rebuilt: [(UUID, String)] = []
+            var recordsBySlot: [Int: [ClipRecord]] = [:]
+            var searchableEstimate = 0
+            for record in recordSnapshot where record.kind != .image {
+                recordsBySlot[ClipSearchIndex.slot(for: record.id), default: []].append(record)
+                searchableEstimate += 1
+            }
 
-            for id in ids {
-                if let data = try? self.readProtectedData(at: textURL(id)),
-                   let text = String(data: data, encoding: .utf8),
-                   let entry = ClipSearch.makeEntry(text: text) {
-                    loaded[id] = entry
-                    continue
+            var loaded: [UUID: ClipSearchEntry] = [:]
+            loaded.reserveCapacity(searchableEstimate)
+            var rebuilt: [(UUID, String)] = []
+            var candidate = ClipSearchIndex.build(records: [], entries: [:])
+            var slotsToRebuild: [Int] = []
+            var sparseSlots: [Int] = []
+            var needsGlobalRebuild = false
+            var occupiedSlots = Set<Int>()
+
+            for slot in 0..<ClipSearchIndex.segmentCount {
+                guard let slotRecords = recordsBySlot[slot], !slotRecords.isEmpty else { continue }
+                autoreleasepool {
+                    let persistedSegment: ClipSearchIndex.Segment?
+                    if let protected = try? self.readProtectedData(at: segmentURL(slot)),
+                       let decoded = try? ClipSearchIndex.decodeSegment(
+                           protected, expectedSlot: slot
+                       ) {
+                        persistedSegment = decoded
+                    } else {
+                        persistedSegment = nil
+                    }
+
+                    var slotLoadedRecords: [ClipRecord] = []
+                    slotLoadedRecords.reserveCapacity(slotRecords.count)
+
+                    for record in slotRecords {
+                        autoreleasepool {
+                            if let data = try? self.readProtectedData(at: textURL(record.id)),
+                               let text = String(data: data, encoding: .utf8),
+                               !text.isEmpty {
+                                let sharedText = (text == record.preview) ? record.preview : text
+                                let entry: ClipSearchEntry?
+                                if let doc = persistedSegment?.documents[record.id],
+                                   !doc.textDigest.isEmpty,
+                                   sharedText.utf8.count <= ClipSearch.maxTextLength,
+                                   ClipSearchIndex.textDigest(sharedText) == doc.textDigest {
+                                    entry = ClipSearchEntry(
+                                        text: sharedText, pinyin: doc.pinyin, initials: doc.initials
+                                    )
+                                } else if let built = ClipSearch.makeEntry(text: sharedText) {
+                                    if built.text == record.preview {
+                                        entry = ClipSearchEntry(
+                                            text: record.preview,
+                                            pinyin: built.pinyin, initials: built.initials
+                                        )
+                                    } else {
+                                        entry = built
+                                    }
+                                } else {
+                                    entry = nil
+                                }
+                                if let entry {
+                                    loaded[record.id] = entry
+                                    slotLoadedRecords.append(record)
+                                }
+                                return
+                            }
+                            // Pre-upgrade plain-text backfill only. Never read large
+                            // `.image`, `.files`, or `.oversized` payloads here.
+                            guard record.kind != .files, !record.oversized else { return }
+                            guard let data = try? self.readProtectedData(at: payloadURL(record.id)),
+                                  let payload = ClipPayloadCoder.decode(data),
+                                  let text = ClipCapture.plainTextOnly(from: payload),
+                                  let built = ClipSearch.makeEntry(text: text)
+                            else { return }
+                            let entry = built.text == record.preview
+                                ? ClipSearchEntry(
+                                    text: record.preview,
+                                    pinyin: built.pinyin, initials: built.initials
+                                )
+                                : built
+                            loaded[record.id] = entry
+                            slotLoadedRecords.append(record)
+                            rebuilt.append((record.id, entry.text))
+                        }
+                    }
+
+                    guard !slotLoadedRecords.isEmpty else { return }
+                    occupiedSlots.insert(slot)
+                    guard !needsGlobalRebuild else { return }
+
+                    let expectedByID = Dictionary(
+                        slotLoadedRecords.map { ($0.id, $0) },
+                        uniquingKeysWith: { current, _ in current }
+                    )
+                    if let segment = persistedSegment,
+                       expectedByID.count == slotLoadedRecords.count,
+                       segment.documents.allSatisfy({ id, _ in
+                           guard let record = expectedByID[id],
+                                 let entry = loaded[id]
+                           else { return false }
+                           return segment.contains(
+                               recordID: id, recordDigest: record.digest, entry: entry
+                           )
+                       }) {
+                        do {
+                            try candidate.replaceSegment(segment)
+                            if segment.documents.count < expectedByID.count {
+                                sparseSlots.append(slot)
+                            }
+                        } catch {
+                            needsGlobalRebuild = true
+                        }
+                    } else {
+                        slotsToRebuild.append(slot)
+                    }
                 }
-                // Pre-upgrade entry. Plain text only — unpacking RTF or HTML goes
-                // through AppKit, which is not allowed here.
-                guard let data = try? self.readProtectedData(at: payloadURL(id)),
-                      let payload = ClipPayloadCoder.decode(data),
-                      let text = ClipCapture.plainTextOnly(from: payload),
-                      let entry = ClipSearch.makeEntry(text: text)
-                else { continue }
-                loaded[id] = entry
-                rebuilt.append((id, entry.text))
+                _ = malloc_zone_pressure_relief(malloc_default_zone(), 0)
             }
 
             for (id, text) in rebuilt {
-                do {
-                    try self.writeProtectedData(Data(text.utf8), to: textURL(id))
-                } catch {
-                    log.error("search text backfill failed for \(id.uuidString, privacy: .public): \(error.localizedDescription, privacy: .public)")
+                autoreleasepool {
+                    do {
+                        try self.writeProtectedData(Data(text.utf8), to: textURL(id))
+                    } catch {
+                        log.error("search text backfill failed for \(id.uuidString, privacy: .public): \(error.localizedDescription, privacy: .public)")
+                    }
                 }
             }
             if !rebuilt.isEmpty {
                 log.info("search index backfilled for \(rebuilt.count) older entries")
             }
 
-            var inverted = ClipSearchIndex.empty
+            let inverted: ClipSearchIndex
             var rebuiltSlots = Set<Int>()
-            let recordsBySlot = Dictionary(grouping: recordSnapshot.filter {
-                loaded[$0.id] != nil
-            }, by: { ClipSearchIndex.slot(for: $0.id) })
-            if let restored = Self.restorePersistedSearchIndex(
-                recordsBySlot: recordsBySlot, entries: loaded,
-                readProtectedSegment: { try self.readProtectedData(at: segmentURL($0)) }
-            ) {
-                inverted = restored
-            } else {
-                // `restorePersistedSearchIndex` owns its partial candidate locally. It
-                // has been released before this global rebuild begins, so decoded 12KiB
-                // document filters never coexist with the replacement index.
+            if occupiedSlots.isEmpty {
+                inverted = .empty
+            } else if needsGlobalRebuild || slotsToRebuild.count == occupiedSlots.count {
+                // Release partial candidate before global parallel rebuild so old filter
+                // tables never coexist with the replacement index.
+                candidate = .empty
+                _ = malloc_zone_pressure_relief(malloc_default_zone(), 0)
                 let searchableRecords = recordSnapshot.filter { loaded[$0.id] != nil }
                 inverted = ClipSearchIndex.build(records: searchableRecords, entries: loaded)
-                // The global allocator distributes its fixed budget across every slot;
-                // its decisions differ from any previously decoded segment, so persist
-                // one coherent generation rather than a mixture of budget epochs.
-                rebuiltSlots.formUnion(recordsBySlot.keys)
+                rebuiltSlots.formUnion(occupiedSlots)
+            } else if !slotsToRebuild.isEmpty || !sparseSlots.isEmpty {
+                // Per-slot recovery: preserve all valid restored slots and rebuild only
+                // damaged/stale slots or fill missing records from sparse segments on
+                // `loadQueue` so the main thread only handles launch-window captures.
+                for slot in slotsToRebuild {
+                    autoreleasepool {
+                        for record in (recordsBySlot[slot] ?? []) {
+                            guard let entry = loaded[record.id] else { continue }
+                            candidate.upsert(record: record, entry: entry)
+                        }
+                    }
+                    rebuiltSlots.insert(slot)
+                }
+                for slot in sparseSlots {
+                    var slotChanged = false
+                    autoreleasepool {
+                        for record in (recordsBySlot[slot] ?? []) {
+                            guard let entry = loaded[record.id],
+                                  !candidate.contains(record: record, entry: entry)
+                            else { continue }
+                            let wasPresent = candidate.documentIDs.contains(record.id)
+                            candidate.upsert(record: record, entry: entry)
+                            let isPresent = candidate.contains(record: record, entry: entry)
+                            if wasPresent || isPresent {
+                                slotChanged = true
+                            }
+                        }
+                    }
+                    if slotChanged { rebuiltSlots.insert(slot) }
+                }
+                inverted = candidate
+            } else {
+                inverted = candidate
             }
+            _ = malloc_zone_pressure_relief(malloc_default_zone(), 0)
 
             DispatchQueue.main.async {
                 // A record can be evicted while the scan is in flight — the hourly sweep,
@@ -2064,9 +2516,9 @@ final class ClipStore {
                 self.searchIndex.merge(surviving) { current, _ in current }
                 var adopted = inverted
                 var dirtySlots = rebuiltSlots
-                for id in adopted.documentIDs where !live.contains(id) {
-                    adopted.remove(id)
-                    dirtySlots.insert(ClipSearchIndex.slot(for: id))
+                let staleIDs = adopted.documentIDs.subtracting(live)
+                if !staleIDs.isEmpty {
+                    dirtySlots.formUnion(adopted.remove(staleIDs))
                 }
                 let reconciled = Self.reconcileRestoredSearchIndex(
                     adopted, records: self.records, entries: self.searchIndex
@@ -2086,64 +2538,75 @@ final class ClipStore {
         scheduleSearchSegmentWrites([slot])
     }
 
-    private func scheduleSearchSegmentWrites(_ slots: Set<Int>) {
-        guard vault.isReady, !slots.isEmpty else { return }
-        // Keep one newest COW snapshot and one worker rather than enqueueing an encoding
-        // closure per capture/edit. A 10K import can otherwise spend minutes encoding
-        // snapshots that are obsolete before their write begins.
-        let shouldSchedule = searchSegmentEpochLock.withLock { () -> Bool in
+    private func scheduleSearchSegmentWrites(_ slots: Set<Int>, immediate: Bool = false) {
+        guard vault.isReady, isInvertedSearchReady, !slots.isEmpty else { return }
+        // Coalesce segment mutations onto one debounced worker so bursts and bulk
+        // imports encode and persist each affected slot once instead of once per edit.
+        let work = searchSegmentEpochLock.withLock { () -> DispatchWorkItem in
             for slot in slots {
-                let epoch = searchSegmentEpochs[slot, default: 0] &+ 1
-                searchSegmentEpochs[slot] = epoch
+                searchSegmentEpochs[slot] = searchSegmentEpochs[slot, default: 0] &+ 1
                 pendingSearchSegmentSlots.insert(slot)
             }
             pendingSearchSegmentIndex = invertedSearchIndex
-            guard !isSearchSegmentWorkerScheduled else { return false }
-            isSearchSegmentWorkerScheduled = true
-            return true
+            searchSegmentWorkItem?.cancel()
+            let item = DispatchWorkItem { [weak self] in
+                self?.flushPendingSearchSegmentsOnIO()
+            }
+            searchSegmentWorkItem = item
+            return item
         }
-        guard shouldSchedule else { return }
-        io.async { [weak self, log] in
-            guard let self, self.vault.isReady else { return }
-            while true {
-                let batch = self.searchSegmentEpochLock.withLock {
-                    () -> (ClipSearchIndex, [(slot: Int, epoch: UInt64, url: URL)])? in
-                    guard let snapshot = self.pendingSearchSegmentIndex,
-                          !self.pendingSearchSegmentSlots.isEmpty
-                    else {
-                        self.isSearchSegmentWorkerScheduled = false
-                        return nil
-                    }
-                    let writes = self.pendingSearchSegmentSlots.sorted().map { slot in
-                        (
-                            slot: slot,
-                            epoch: self.searchSegmentEpochs[slot, default: 0],
-                            url: self.searchSegmentURL(slot)
-                        )
-                    }
-                    self.pendingSearchSegmentSlots.removeAll(keepingCapacity: true)
-                    self.pendingSearchSegmentIndex = nil
-                    return (snapshot, writes)
+        if immediate { io.async(execute: work) }
+        else { io.asyncAfter(deadline: .now() + 3.0, execute: work) }
+    }
+
+    /// Encodes and persists any pending debounced search segments. Must run on `io`.
+    private func flushPendingSearchSegmentsOnIO() {
+        guard vault.isReady else { return }
+        while true {
+            let batch = searchSegmentEpochLock.withLock {
+                () -> (ClipSearchIndex, [(slot: Int, epoch: UInt64, url: URL)])? in
+                guard let snapshot = pendingSearchSegmentIndex,
+                      !pendingSearchSegmentSlots.isEmpty
+                else {
+                    searchSegmentWorkItem?.cancel()
+                    searchSegmentWorkItem = nil
+                    return nil
                 }
-                guard let (indexSnapshot, writes) = batch else { return }
-                for write in writes {
+                searchSegmentWorkItem?.cancel()
+                searchSegmentWorkItem = nil
+                let writes = pendingSearchSegmentSlots.sorted().map { slot in
+                    (
+                        slot: slot,
+                        epoch: searchSegmentEpochs[slot, default: 0],
+                        url: searchSegmentURL(slot)
+                    )
+                }
+                pendingSearchSegmentSlots.removeAll(keepingCapacity: true)
+                pendingSearchSegmentIndex = nil
+                return (snapshot, writes)
+            }
+            guard let (indexSnapshot, writes) = batch else { return }
+            for write in writes {
+                autoreleasepool {
                     let isCurrent = self.searchSegmentEpochLock.withLock {
                         self.searchSegmentEpochs[write.slot] == write.epoch
                     }
-                    guard isCurrent else { continue }
+                    guard isCurrent else { return }
                     let data: Data
                     do { data = try indexSnapshot.encodedSegment(slot: write.slot) }
                     catch {
-                        log.error("search segment \(write.slot) could not be encoded")
-                        continue
+                        self.log.error("search segment \(write.slot) could not be encoded")
+                        return
                     }
                     let stillCurrent = self.searchSegmentEpochLock.withLock {
                         self.searchSegmentEpochs[write.slot] == write.epoch
                     }
-                    guard stillCurrent else { continue }
-                    do { try self.writeProtectedData(data, to: write.url) }
-                    catch {
-                        log.error("search segment write failed for \(write.url.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .public)")
+                    guard stillCurrent else { return }
+                    do {
+                        // Derived cache: atomic 0600 rename without per-segment fsync.
+                        try self.writeProtectedData(data, to: write.url, durable: false)
+                    } catch {
+                        self.log.error("search segment write failed for \(write.url.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .public)")
                     }
                 }
             }
@@ -2190,10 +2653,10 @@ final class ClipStore {
         flushToken = token
         flushWorkItem = item
         // `immediate` still does not block the main thread — it only drops the debounce,
-        // so the snapshot reaches disk in milliseconds instead of after 0.6 idle seconds.
+        // so the snapshot reaches disk in milliseconds instead of after 2.0 idle seconds.
         // See `persistTombstones` for why a batch deletion cannot afford the wait.
         if immediate { io.async(execute: item) }
-        else { io.asyncAfter(deadline: .now() + 0.6, execute: item) }
+        else { io.asyncAfter(deadline: .now() + 2.0, execute: item) }
     }
 
     /// Writes the index immediately. Called on quit, where a debounced write would be
@@ -2218,7 +2681,10 @@ final class ClipStore {
         // cannot publish a row before its payload, and no older payload write can land
         // after this snapshot has been committed.
         let epoch = indexEpoch
-        return io.sync { writeIndexSnapshot(snapshot, epoch: epoch, token: nil) }
+        return io.sync {
+            flushPendingSearchSegmentsOnIO()
+            return writeIndexSnapshot(snapshot, epoch: epoch, token: nil)
+        }
     }
 
     /// Writes the recovery copy first and the primary second. Either file is always an
@@ -2227,95 +2693,101 @@ final class ClipStore {
     private func writeIndexSnapshot(
         _ snapshot: [ClipRecord], epoch: UInt64, token: FlushToken?
     ) -> Bool {
-        guard vault.isReady else { return false }
-        guard epoch >= lastCommittedEpoch else {
-            log.error("refusing stale index epoch \(epoch); committed epoch is \(self.lastCommittedEpoch)")
-            return false
-        }
-        let snapshotIDs = Set(snapshot.filter { !$0.oversized }.map(\.id))
-        let failed = snapshotIDs.intersection(failedPayloadIDs)
-        guard failed.isEmpty else {
-            log.error("index commit refused because \(failed.count) payload writes failed")
-            return false
-        }
-        guard token?.isCancelled != true else { return false }
+        autoreleasepool {
+            guard vault.isReady else { return false }
+            guard epoch >= lastCommittedEpoch else {
+                log.error("refusing stale index epoch \(epoch); committed epoch is \(self.lastCommittedEpoch)")
+                return false
+            }
+            if !failedPayloadIDs.isEmpty {
+                var failedCount = 0
+                for record in snapshot where !record.oversized && failedPayloadIDs.contains(record.id) {
+                    failedCount += 1
+                }
+                guard failedCount == 0 else {
+                    log.error("index commit refused because \(failedCount) payload writes failed")
+                    return false
+                }
+            }
+            guard token?.isCancelled != true else { return false }
 
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        // No `.prettyPrinted`: the bytes are sealed the moment they leave here, so the
-        // indentation was paid for on every commit and read by nobody. `decodeIndex`
-        // goes through JSONDecoder and `plaintextHash` hashes whatever was written, so
-        // neither depends on the layout — including for an index written by an older
-        // build, whose own bytes and own recorded hash still agree with each other.
-        let data: Data
-        do {
-            data = try encoder.encode(IndexEnvelope(epoch: epoch, records: snapshot))
-        } catch {
-            log.error("index encoding failed: \(error.localizedDescription, privacy: .public)")
-            return false
-        }
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .iso8601
+            // No `.prettyPrinted`: the bytes are sealed the moment they leave here, so the
+            // indentation was paid for on every commit and read by nobody. `decodeIndex`
+            // goes through JSONDecoder and `plaintextHash` hashes whatever was written, so
+            // neither depends on the layout — including for an index written by an older
+            // build, whose own bytes and own recorded hash still agree with each other.
+            let data: Data
+            do {
+                data = try encoder.encode(IndexEnvelope(epoch: epoch, records: snapshot))
+            } catch {
+                log.error("index encoding failed: \(error.localizedDescription, privacy: .public)")
+                return false
+            }
 
-        // Crash-consistent anti-replay order: encrypted staging is durable before the
-        // trusted pending high-water advances. A restart can finish this exact snapshot;
-        // it never accepts the previously committed generation as current.
-        do {
-            try writeProtectedData(data, to: indexTransactionURL)
-            try vault.beginIndexCommit(epoch: epoch, plaintext: data)
-        } catch {
-            log.error("index trusted staging failed: \(error.localizedDescription, privacy: .public)")
-            return false
-        }
+            // Crash-consistent anti-replay order: encrypted staging is durable before the
+            // trusted pending high-water advances. A restart can finish this exact snapshot;
+            // it never accepts the previously committed generation as current.
+            do {
+                try writeProtectedData(data, to: indexTransactionURL)
+                try vault.beginIndexCommit(epoch: epoch, plaintext: data)
+            } catch {
+                log.error("index trusted staging failed: \(error.localizedDescription, privacy: .public)")
+                return false
+            }
 
-        var backupSucceeded = false
-        do {
-            try writeProtectedData(data, to: backupIndexURL)
-            backupSucceeded = true
-        } catch {
-            log.error("index backup write failed: \(error.localizedDescription, privacy: .public)")
-        }
+            var backupSucceeded = false
+            do {
+                try writeProtectedData(data, to: backupIndexURL)
+                backupSucceeded = true
+            } catch {
+                log.error("index backup write failed: \(error.localizedDescription, privacy: .public)")
+            }
 
-        guard token?.isCancelled != true else { return false }
-        do {
-            try writeProtectedData(data, to: indexURL)
-            guard backupSucceeded else { return false }
-            try vault.completeIndexCommit(epoch: epoch, plaintext: data)
-            lastCommittedEpoch = epoch
-            cleanCommittedJournals(snapshot: snapshot, epoch: epoch)
-            try? FileManager.default.removeItem(at: indexTransactionURL)
-            log.info("index committed: \(snapshot.count) entries")
-            return true
-        } catch {
-            log.error("index primary write failed: \(error.localizedDescription, privacy: .public)")
-            return false
+            guard token?.isCancelled != true else { return false }
+            do {
+                try writeProtectedData(data, to: indexURL)
+                guard backupSucceeded else { return false }
+                try vault.completeIndexCommit(epoch: epoch, plaintext: data)
+                lastCommittedEpoch = epoch
+                cleanCommittedJournals(snapshot: snapshot, epoch: epoch)
+                _ = Darwin.unlink(indexTransactionURL.path)
+                log.info("index committed: \(snapshot.count) entries")
+                return true
+            } catch {
+                log.error("index primary write failed: \(error.localizedDescription, privacy: .public)")
+                return false
+            }
         }
     }
 
     private func cleanCommittedJournals(snapshot: [ClipRecord], epoch: UInt64) {
         let fm = FileManager.default
+        let pendingNames = ((try? fm.contentsOfDirectory(atPath: pendingDirectory.path)) ?? [])
+            .filter { $0.hasSuffix(".json") }
+        let tombstoneNames = ((try? fm.contentsOfDirectory(atPath: tombstoneDirectory.path)) ?? [])
+            .filter { $0.hasSuffix(".json") }
+        guard !pendingNames.isEmpty || !tombstoneNames.isEmpty else { return }
+
         let records = Dictionary(uniqueKeysWithValues: snapshot.map { ($0.id, $0) })
 
-        // Driven by the directory, not by the snapshot. A committed history has a
-        // pending journal for the handful of rows written since the last flush, so
-        // asking the filesystem for every record's journal meant one failing open per
-        // record per commit — a thousand of them for the two that existed. The
-        // tombstone half below has always been written this way.
-        if let names = try? fm.contentsOfDirectory(atPath: pendingDirectory.path) {
+        if !pendingNames.isEmpty {
             let decoder = JSONDecoder()
             decoder.dateDecodingStrategy = .iso8601
-            for name in names where (name as NSString).pathExtension == "json" {
-                let stem = (name as NSString).deletingPathExtension
+            for name in pendingNames {
+                let stem = String(name.dropLast(5))
                 guard let id = UUID(uuidString: stem), let record = records[id] else { continue }
                 let url = pendingDirectory.appendingPathComponent(name)
                 guard let data = try? readProtectedData(at: url),
                       let pending = try? decoder.decode(PendingRecord.self, from: data),
                       pending.epoch <= epoch, pending.record.digest == record.digest
                 else { continue }
-                try? fm.removeItem(at: url)
+                _ = Darwin.unlink(url.path)
             }
         }
 
-        guard let names = try? fm.contentsOfDirectory(atPath: tombstoneDirectory.path) else { return }
-        for name in names where (name as NSString).pathExtension == "json" {
+        for name in tombstoneNames {
             guard let entries = decodeTombstoneFile(named: name) else { continue }
             // A batch file is the proof for every id it names, so it may only be dropped
             // once every one of them has individually finished with it. Each id is judged
@@ -2326,7 +2798,7 @@ final class ClipStore {
                     && !fm.fileExists(atPath: pendingURL(entry.id).path)
             }
             guard retired else { continue }
-            try? fm.removeItem(at: tombstoneDirectory.appendingPathComponent(name))
+            _ = Darwin.unlink(tombstoneDirectory.appendingPathComponent(name).path)
         }
     }
 
@@ -2340,7 +2812,7 @@ final class ClipStore {
 
     /// Immutable capture work prepared away from the main thread. Live clipboard
     /// insertion consumes this instead of hashing, parsing rich text, decoding an image,
-    /// creating a thumbnail, or building a search entry while UI state is being mutated.
+    /// creating a thumbnail, or building a search entry/filter while UI state is being mutated.
     struct CapturePreparation {
         var digest: String
         var preview: String
@@ -2349,6 +2821,9 @@ final class ClipStore {
         var fileCount: Int?
         var colorHex: String?
         var image: PreparedImage?
+        var gramFilter: Data? = nil
+        var entryDigest: String? = nil
+        var textDigest: String? = nil
     }
 
     static func prepareCapturedPayload(
@@ -2392,53 +2867,80 @@ final class ClipStore {
             contentTag = nil
         }
 
+        let searchEntry: ClipSearchEntry?
+        if let rawEntry = body.flatMap({ ClipSearch.makeEntry(text: $0) }) {
+            searchEntry = rawEntry.text == preview
+                ? ClipSearchEntry(text: preview, pinyin: rawEntry.pinyin, initials: rawEntry.initials)
+                : rawEntry
+        } else {
+            searchEntry = nil
+        }
+
+        let gramFilter = searchEntry.map {
+            ClipSearchIndex.makeGramFilter(preview: preview, sourceName: nil, entry: $0)
+        }
+        let entryDigest = searchEntry.map(ClipSearchIndex.digest)
+        let textDigest = searchEntry.map { ClipSearchIndex.textDigest($0.text) }
+
         return CapturePreparation(
             digest: analysis.digest,
             preview: preview,
-            searchEntry: body.flatMap { ClipSearch.makeEntry(text: $0) },
+            searchEntry: searchEntry,
             contentTag: contentTag,
             fileCount: kind == .files ? fileURLs.count : nil,
             colorHex: colorHex,
-            image: kind == .image ? prepareImage(payload) : nil
+            image: kind == .image ? prepareImage(payload) : nil,
+            gramFilter: gramFilter,
+            entryDigest: entryDigest,
+            textDigest: textDigest
         )
     }
 
-    /// ImageIO is thread-safe and avoids the AppKit drawing stack used by the legacy
-    /// synchronous insertion path. The source bytes remain bounded by capture options.
+    /// ImageIO is thread-safe and reads dimensions from header properties without
+    /// decoding a full Retina bitmap just to inspect width and height.
     private static func prepareImage(_ payload: ClipPayload) -> PreparedImage? {
-        let data = payload.lazy.compactMap { item in
-            item[NSPasteboard.PasteboardType.png.rawValue]
-                ?? item[NSPasteboard.PasteboardType.tiff.rawValue]
-        }.first
-        guard let data,
-              let source = CGImageSourceCreateWithData(data as CFData, nil),
-              let image = CGImageSourceCreateImageAtIndex(source, 0, nil)
-        else { return nil }
+        autoreleasepool {
+            let data = payload.lazy.compactMap { item in
+                item[NSPasteboard.PasteboardType.png.rawValue]
+                    ?? item[NSPasteboard.PasteboardType.tiff.rawValue]
+            }.first
+            guard let data,
+                  let source = CGImageSourceCreateWithData(
+                      data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary
+                  ),
+                  CGImageSourceGetCount(source) > 0,
+                  let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil)
+                      as? [CFString: Any],
+                  let width = (properties[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,
+                  let height = (properties[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue,
+                  width > 0, height > 0
+            else { return nil }
 
-        let width = image.width
-        let height = image.height
-        let options: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: 720,
-        ]
-        var thumbnailData: Data?
-        if let thumbnail = CGImageSourceCreateThumbnailAtIndex(
-            source, 0, options as CFDictionary
-        ) {
-            let destinationData = NSMutableData()
-            if let destination = CGImageDestinationCreateWithData(
-                destinationData, NSPasteboard.PasteboardType.png.rawValue as CFString, 1, nil
+            let options: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: 720,
+                kCGImageSourceShouldCache: false,
+                kCGImageSourceShouldCacheImmediately: false,
+            ]
+            var thumbnailData: Data?
+            if let thumbnail = CGImageSourceCreateThumbnailAtIndex(
+                source, 0, options as CFDictionary
             ) {
-                CGImageDestinationAddImage(destination, thumbnail, nil)
-                if CGImageDestinationFinalize(destination) {
-                    thumbnailData = destinationData as Data
+                let destinationData = NSMutableData()
+                if let destination = CGImageDestinationCreateWithData(
+                    destinationData, NSPasteboard.PasteboardType.png.rawValue as CFString, 1, nil
+                ) {
+                    CGImageDestinationAddImage(destination, thumbnail, nil)
+                    if CGImageDestinationFinalize(destination) {
+                        thumbnailData = destinationData as Data
+                    }
                 }
             }
+            return PreparedImage(
+                pixelWidth: width, pixelHeight: height, thumbnailData: thumbnailData
+            )
         }
-        return PreparedImage(
-            pixelWidth: width, pixelHeight: height, thumbnailData: thumbnailData
-        )
     }
 
     struct Insertion {
@@ -2573,16 +3075,27 @@ final class ClipStore {
         var searchTextData: Data?
         var insertedSearchEntry: ClipSearchEntry?
         if let entry = insertion.prepared?.searchEntry {
-            searchIndex[id] = entry
-            searchTextData = Data(entry.text.utf8)
-            insertedSearchEntry = entry
-        } else if let text = body, let entry = ClipSearch.makeEntry(text: text) {
-            searchIndex[id] = entry
-            searchTextData = Data(entry.text.utf8)
-            insertedSearchEntry = entry
+            let sharedEntry = entry.text == record.preview
+                ? ClipSearchEntry(text: record.preview, pinyin: entry.pinyin, initials: entry.initials)
+                : entry
+            searchIndex[id] = sharedEntry
+            searchTextData = Data(sharedEntry.text.utf8)
+            insertedSearchEntry = sharedEntry
+        } else if let text = body, let built = ClipSearch.makeEntry(text: text) {
+            let sharedEntry = built.text == record.preview
+                ? ClipSearchEntry(text: record.preview, pinyin: built.pinyin, initials: built.initials)
+                : built
+            searchIndex[id] = sharedEntry
+            searchTextData = Data(sharedEntry.text.utf8)
+            insertedSearchEntry = sharedEntry
         }
         if let insertedSearchEntry {
-            invertedSearchIndex.upsert(record: record, entry: insertedSearchEntry)
+            invertedSearchIndex.upsert(
+                record: record, entry: insertedSearchEntry,
+                precomputedFilter: insertion.prepared?.gramFilter,
+                precomputedEntryDigest: insertion.prepared?.entryDigest,
+                precomputedTextDigest: insertion.prepared?.textDigest
+            )
             scheduleSearchSegmentWrite(ClipSearchIndex.slot(for: id))
         }
 
@@ -2626,7 +3139,8 @@ final class ClipStore {
             }
             if let thumbnailData {
                 do {
-                    try self.writeProtectedData(thumbnailData, to: thumbURL)
+                    // Derived cache: atomic 0600 rename without per-thumbnail fsync.
+                    try self.writeProtectedData(thumbnailData, to: thumbURL, durable: false)
                 } catch {
                     log.error("thumbnail write failed for \(id.uuidString, privacy: .public): \(error.localizedDescription, privacy: .public)")
                 }
@@ -2643,8 +3157,8 @@ final class ClipStore {
         }
         log.info("recorded \(insertion.kind.rawValue, privacy: .public) entry, \(insertion.byteSize) bytes, from \(insertion.sourceName ?? "unknown", privacy: .public)")
 
-        sweep()
-        scheduleFlush()
+        let needsImmediate = sweep(deferFlush: true)
+        scheduleFlush(immediate: needsImmediate)
         return record
     }
 
@@ -2853,21 +3367,23 @@ final class ClipStore {
     /// stages plaintext on disk, so preview, drag and interoperability may call it from
     /// their own queues.
     private func authenticatedPayload(for id: UUID) -> (data: Data, payload: ClipPayload)? {
-        do {
-            let data = try readProtectedData(at: payloadURL(id))
-            digestLock.lock()
-            let expectedDigest = payloadDigests[id]
-            digestLock.unlock()
-            guard let expectedDigest,
-                  let payload = ClipPayloadCoder.decode(data),
-                  ClipPayloadCoder.digest(payload) == expectedDigest else {
-                log.error("payload bytes for \(id.uuidString, privacy: .public) disagree with the authenticated index digest")
+        autoreleasepool {
+            do {
+                let data = try readProtectedData(at: payloadURL(id))
+                digestLock.lock()
+                let expectedDigest = payloadDigests[id]
+                digestLock.unlock()
+                guard let expectedDigest,
+                      let payload = ClipPayloadCoder.decode(data),
+                      ClipPayloadCoder.digest(payload) == expectedDigest else {
+                    log.error("payload bytes for \(id.uuidString, privacy: .public) disagree with the authenticated index digest")
+                    return nil
+                }
+                return (data, payload)
+            } catch {
+                log.error("payload bytes for \(id.uuidString, privacy: .public) could not be authenticated: \(error.localizedDescription, privacy: .public)")
                 return nil
             }
-            return (data, payload)
-        } catch {
-            log.error("payload bytes for \(id.uuidString, privacy: .public) could not be authenticated: \(error.localizedDescription, privacy: .public)")
-            return nil
         }
     }
 
@@ -3106,15 +3622,20 @@ final class ClipStore {
         digestToID[record.digest] = id
 
         var searchData: Data?
-        if let entry = ClipSearch.makeEntry(text: newText) {
+        if let built = ClipSearch.makeEntry(text: newText) {
+            let entry = built.text == record.preview
+                ? ClipSearchEntry(text: record.preview, pinyin: built.pinyin, initials: built.initials)
+                : built
             searchIndex[id] = entry
             searchData = Data(entry.text.utf8)
             invertedSearchIndex.upsert(record: record, entry: entry)
+            scheduleSearchSegmentWrite(ClipSearchIndex.slot(for: id))
         } else {
             searchIndex[id] = nil
-            invertedSearchIndex.remove(id)
+            if invertedSearchIndex.remove(id) {
+                scheduleSearchSegmentWrite(ClipSearchIndex.slot(for: id))
+            }
         }
-        scheduleSearchSegmentWrite(ClipSearchIndex.slot(for: id))
 
         let searchURL = searchTextURL(id)
         io.async { [weak self, log] in
@@ -3123,10 +3644,7 @@ final class ClipStore {
                 if let searchData {
                     try self.writeProtectedData(searchData, to: searchURL)
                 } else {
-                    let fm = FileManager.default
-                    if fm.fileExists(atPath: searchURL.path) {
-                        try fm.removeItem(at: searchURL)
-                    }
+                    Self.unlinkIfPresent(searchURL.path, log: log)
                 }
             } catch {
                 log.error("edited search text write failed for \(id.uuidString, privacy: .public): \(error.localizedDescription, privacy: .public)")
@@ -3216,7 +3734,6 @@ final class ClipStore {
         ) else { return [] }
 
         var entries: [UUID: ClipSearchEntry] = [:]
-        var searchSlots = Set<Int>()
         records.removeAll { record in
             guard doomed.contains(record.id) else { return false }
             // The files stay for the undo window, but the row is out of the history, so
@@ -3227,14 +3744,12 @@ final class ClipStore {
                 entries[record.id] = entry
                 searchIndex[record.id] = nil
             }
-            searchSlots.insert(ClipSearchIndex.slot(for: record.id))
             return true
         }
-        // `removed` is the same predicate `removeAll` just applied, so this is exactly
-        // the set the per-id loop used to walk — handed over at once so each affected
-        // segment repacks its gram table once instead of once per row.
-        invertedSearchIndex.remove(Set(removed.map(\.id)))
-        scheduleSearchSegmentWrites(searchSlots)
+        // Only dirty slots where an indexed document was actually removed, so deleting
+        // images never triggers search-segment rewrites.
+        let dirtySlots = invertedSearchIndex.remove(Set(removed.map(\.id)))
+        if !dirtySlots.isEmpty { scheduleSearchSegmentWrites(dirtySlots) }
         commitPendingDeletion()
         pendingDeletion = PendingDeletion(records: removed, entries: entries)
         let work = DispatchWorkItem { [weak self] in self?.commitPendingDeletion() }
@@ -3377,13 +3892,15 @@ final class ClipStore {
         // flush. Rewriting 0..n over the whole band is idempotent, so it costs nothing to
         // do it unconditionally.
         normalizePinnedRanks(reclaimedBy: Set(restored.map(\.id)))
+        var restoredSlots = Set<Int>()
         for record in restored {
             if let entry = pending.entries[record.id] {
                 searchIndex[record.id] = entry
                 invertedSearchIndex.upsert(record: record, entry: entry)
+                restoredSlots.insert(ClipSearchIndex.slot(for: record.id))
             }
         }
-        scheduleSearchSegmentWrites(Set(restored.map { ClipSearchIndex.slot(for: $0.id) }))
+        if !restoredSlots.isEmpty { scheduleSearchSegmentWrites(restoredSlots) }
         if !superseded.isEmpty { removeFiles(for: superseded) }
         scheduleFlush()
         log.info("restored \(restored.count) deleted entries")
@@ -3399,6 +3916,12 @@ final class ClipStore {
         guard let pending = pendingDeletion else { return }
         pendingDeletion = nil
         removeFiles(for: pending.records.map(\.id))
+    }
+
+    private static func unlinkIfPresent(_ path: String, log: Logger) {
+        if Darwin.unlink(path) != 0 && errno != ENOENT {
+            log.error("clipboard file removal failed for \(path, privacy: .public): errno \(errno)")
+        }
     }
 
     /// The one place every deletion path funnels through, so neither the in-memory
@@ -3417,31 +3940,25 @@ final class ClipStore {
         for (id, digest) in removedDigests where digestToID[digest] == id {
             digestToID[digest] = nil
         }
-        var searchSlots = Set<Int>()
-        for id in ids {
-            searchIndex[id] = nil
-            searchSlots.insert(ClipSearchIndex.slot(for: id))
-        }
-        invertedSearchIndex.remove(Set(ids))
-        scheduleSearchSegmentWrites(searchSlots)
-        let payloads = ids.map(payloadURL)
-        let thumbs = ids.map(thumbnailURL)
-        let searchTexts = ids.map(searchTextURL)
-        let pending = ids.map(pendingURL)
+        for id in ids { searchIndex[id] = nil }
+        let dirtySlots = invertedSearchIndex.remove(Set(ids))
+        if !dirtySlots.isEmpty { scheduleSearchSegmentWrites(dirtySlots) }
+        let dataPrefix = canonicalRootPrefix + "data/"
+        let thumbPrefix = canonicalRootPrefix + "thumbs/"
+        let searchPrefix = canonicalRootPrefix + "search/"
+        let pendingPrefix = canonicalRootPrefix + "pending/"
         io.async { [weak self, log] in
-            let fm = FileManager.default
             for id in ids { self?.failedPayloadIDs.remove(id) }
             if tombstones?.failed == true {
                 log.error("keeping \(ids.count) evicted entries' files: their tombstone was not written")
                 return
             }
-            for url in payloads + thumbs + searchTexts + pending {
-                guard fm.fileExists(atPath: url.path) else { continue }
-                do {
-                    try fm.removeItem(at: url)
-                } catch {
-                    log.error("clipboard file removal failed for \(url.path, privacy: .public): \(error.localizedDescription, privacy: .public)")
-                }
+            for id in ids {
+                let uuid = id.uuidString
+                Self.unlinkIfPresent(dataPrefix + uuid + ".plist", log: log)
+                Self.unlinkIfPresent(thumbPrefix + uuid + ".png", log: log)
+                Self.unlinkIfPresent(searchPrefix + uuid + ".txt", log: log)
+                Self.unlinkIfPresent(pendingPrefix + uuid + ".json", log: log)
             }
         }
     }
@@ -3451,8 +3968,14 @@ final class ClipStore {
     /// Rolling eviction rather than a periodic wipe: age *and* count, whichever bites
     /// first, and pinned entries are exempt from both. A scheduled "delete everything"
     /// would take the things the user deliberately kept along with the noise.
-    func sweep() {
-        guard vault.isReady else { return }
+    ///
+    /// Returns whether a batch tombstone (`doomed.count > 1`) requires an immediate
+    /// index flush. When `deferFlush` is true (used by `insert`), the caller performs
+    /// the single combined `scheduleFlush(immediate:)` so an immediate batch flush is
+    /// never cancelled by a subsequent debounced flush.
+    @discardableResult
+    func sweep(deferFlush: Bool = false) -> Bool {
+        guard vault.isReady else { return false }
         let cutoff = Date().addingTimeInterval(-Double(retentionDays) * 86400)
 
         // A read-only pass first. `sweep` runs on every single capture and almost always
@@ -3466,7 +3989,7 @@ final class ClipStore {
             if record.createdAt < cutoff { expired += 1 }
         }
         let over = max(0, (unpinned - expired) - maxItems)
-        guard expired > 0 || over > 0 else { return }
+        guard expired > 0 || over > 0 else { return false }
 
         var doomed: [UUID] = []
         doomed.reserveCapacity(expired + over)
@@ -3486,19 +4009,21 @@ final class ClipStore {
             }
         }
 
-        guard !doomed.isEmpty else { return }
+        guard !doomed.isEmpty else { return false }
         // Not `persistTombstones`: that one waits for the file queue, and this runs at
         // the end of every `insert` once the history is full — which is its normal
         // state. The wait was behind the payload `insert` had just queued (up to 20 MiB
         // to encode, seal and fsync) and behind any index commit in flight, on the main
         // thread, once per copy.
-        guard let tombstones = queueTombstones(doomed, epoch: indexEpoch &+ 1) else { return }
+        guard let tombstones = queueTombstones(doomed, epoch: indexEpoch &+ 1) else { return false }
         records.removeAll { doomedIDs.contains($0.id) }
         removeFiles(for: doomed, unlessFailed: tombstones)
         log.info("clipboard sweep evicted \(doomed.count) entries")
-        scheduleFlush(immediate: doomed.count > 1)
+        let needsImmediate = doomed.count > 1
+        if !deferFlush { scheduleFlush(immediate: needsImmediate) }
         // Last, so the store is fully consistent before anyone reacts to it.
         onEvicted?(doomed)
+        return needsImmediate
     }
 
     /// Deletes files with no matching record after a healthy load. If this launch had to
@@ -3618,14 +4143,18 @@ final class ClipStore {
     }
 
     private static func byteSize(of directory: URL) -> Int64 {
-        let fm = FileManager.default
-        guard let names = try? fm.contentsOfDirectory(atPath: directory.path) else { return 0 }
+        let dirPath = directory.path
+        guard let dir = opendir(dirPath) else { return 0 }
+        defer { closedir(dir) }
+        let prefix = dirPath.hasSuffix("/") ? dirPath : dirPath + "/"
         var total: Int64 = 0
-        for name in names {
-            let path = directory.appendingPathComponent(name).path
-            guard let attrs = try? fm.attributesOfItem(atPath: path),
-                  let size = attrs[.size] as? NSNumber else { continue }
-            total += size.int64Value
+        while let entry = readdir(dir) {
+            let name = direntName(entry)
+            if name == "." || name == ".." { continue }
+            var info = stat()
+            if lstat(prefix + name, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG {
+                total += Int64(info.st_size)
+            }
         }
         return total
     }

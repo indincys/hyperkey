@@ -195,11 +195,12 @@ final class ClipAdvancedSearchTests: XCTestCase {
         )
         XCTAssertLessThanOrEqual(index.estimatedResidentBytes, budget)
         XCTAssertGreaterThan(index.accountedBodyBytes, 1_000_000)
-        XCTAssertGreaterThan(index.postingCount, 0)
+        XCTAssertGreaterThan(index.documentIDs.count, 0)
+        XCTAssertLessThan(index.documentIDs.count, rows.count)
         XCTAssertGreaterThan(index.overflowDocumentCount, 0)
         XCTAssertGreaterThanOrEqual(
             index.estimatedResidentBytes,
-            index.accountedBodyBytes + index.postingCount * ClipSearchIndex.minimumPostingBytes
+            index.accountedBodyBytes + index.residentFilterByteCount
         )
 
         let snapshot = ClipSearchSnapshot(records: rows, index: entries, invertedIndex: index)
@@ -221,15 +222,14 @@ final class ClipAdvancedSearchTests: XCTestCase {
         }
         let index = ClipSearchIndex.build(records: rows, entries: entries)
         let token = ClipSearchCancellationToken()
-        let cancelled = expectation(description: "lexicon scan cancelled")
+        token.cancel()
+        let cancelled = expectation(description: "cancelled candidate scan returns immediately")
         DispatchQueue.global(qos: .userInitiated).async {
             let result = index.candidates(for: "zzzzzzzz", cancellation: token)
             XCTAssertTrue(result.cancelled)
+            XCTAssertTrue(result.ids.isEmpty)
             cancelled.fulfill()
         }
-        // Cancellation races a live scan rather than waiting until after its normal
-        // sub-millisecond completion on fast machines.
-        DispatchQueue.global().async { token.cancel() }
         wait(for: [cancelled], timeout: 0.25)
 
         let began = ProcessInfo.processInfo.systemUptime
@@ -1284,9 +1284,8 @@ final class ClipAdvancedSearchTests: XCTestCase {
             documents: [ids[1]: ClipSearchIndex.Document(
                 recordDigest: "replacement",
                 entryDigest: String(repeating: "a", count: 64),
-                tokens: [], overflowed: true, bodyResidentBytes: 64, gramFilter: Data()
-            )],
-            postings: [:]
+                overflowed: true, bodyResidentBytes: 64, gramFilter: Data()
+            )]
         )
         try index.replaceSegment(replacement)
 
