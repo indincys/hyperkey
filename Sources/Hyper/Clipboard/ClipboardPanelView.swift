@@ -85,17 +85,31 @@ struct ClipboardPanelView: View {
         // you an action landed — is what the toast does, at the moment it is true, and
         // only for the actions that leave the panel up to be told anything.
         .overlay(alignment: .bottom) {
-            if let toast = model.toast {
+            ToastOverlay(toast: model.toast, reduceMotion: model.reduceMotion)
+        }
+    }
+}
+
+/// Isolated container so `.animation(..., value: toast)` scopes only the toast pill and
+/// never animates `SearchHeader` or `ResultList`.
+private struct ToastOverlay: View {
+    let toast: String?
+    let reduceMotion: Bool
+
+    var body: some View {
+        ZStack(alignment: .bottom) {
+            if let toast {
                 PanelToast(text: toast)
                     .padding(.bottom, 16)
                     .transition(
-                        model.reduceMotion
+                        reduceMotion
                             ? .opacity
                             : .opacity.combined(with: .move(edge: .bottom))
                     )
             }
         }
-        .animation(model.reduceMotion ? nil : .easeOut(duration: 0.18), value: model.toast)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: toast)
+        .allowsHitTesting(false)
     }
 }
 
@@ -216,14 +230,14 @@ private enum ClipHighlight {
         var cursor = string.startIndex
         for range in ranges {
             if cursor < range.lowerBound {
-                result += styled(string[cursor..<range.lowerBound], dimmed)
+                result.append(styled(string[cursor..<range.lowerBound], dimmed))
             }
             var hit = styled(string[range], accent)
             hit.font = emphasis
-            result += hit
+            result.append(hit)
             cursor = range.upperBound
         }
-        if cursor < string.endIndex { result += styled(string[cursor...], dimmed) }
+        if cursor < string.endIndex { result.append(styled(string[cursor...], dimmed)) }
         return result
     }
 }
@@ -838,16 +852,20 @@ private struct GlassPlate<S: InsettableShape>: ViewModifier {
     /// its colour is visible, so the plates that are not lifted do not ask for it.
     var shadow: Color = .clear
 
-    @ViewBuilder
     func body(content: Content) -> some View {
-        let edged = content.overlay(
-            shape.strokeBorder(theme.rim(edge), lineWidth: lineWidth ?? theme.borderWidth)
-        )
-        if shadow == .clear {
-            edged.background(shape.fill(fill))
-        } else {
-            edged.background(shape.fill(fill).shadow(color: shadow, radius: 7, y: 2.5))
-        }
+        content
+            .background {
+                if shadow != .clear {
+                    shape.fill(fill).shadow(color: shadow, radius: 7, y: 2.5)
+                } else if fill != .clear {
+                    shape.fill(fill)
+                }
+            }
+            .overlay {
+                if edge != .clear {
+                    shape.strokeBorder(theme.rim(edge), lineWidth: lineWidth ?? theme.borderWidth)
+                }
+            }
     }
 }
 
@@ -892,6 +910,7 @@ private struct OverlayScrollers: NSViewRepresentable {
         private weak var watched: NSScrollView?
         private var lastOrigin: CGFloat?
         private var showing = false
+        private var fadeDeadline: CFAbsoluteTime = 0
         private var fade: DispatchWorkItem?
 
         /// How long the scroller stays after the last movement.
@@ -903,6 +922,7 @@ private struct OverlayScrollers: NSViewRepresentable {
         }
 
         deinit {
+            fade?.cancel()
             for observer in observers { NotificationCenter.default.removeObserver(observer) }
         }
 
@@ -942,12 +962,26 @@ private struct OverlayScrollers: NSViewRepresentable {
             let origin = scroll.contentView.bounds.origin.y
             guard origin != lastOrigin else { return }
             lastOrigin = origin
-            showing = true
-            scroll.verticalScroller?.alphaValue = 1
+            if !showing {
+                showing = true
+                scroll.verticalScroller?.alphaValue = 1
+            }
+            // Coalesce the fade deadline rather than allocating and cancelling a
+            // `DispatchWorkItem` at 120 Hz on every scroll pixel.
+            fadeDeadline = CFAbsoluteTimeGetCurrent() + Self.linger
+            guard fade == nil else { return }
+            scheduleFadeCheck(delay: Self.linger)
+        }
 
-            fade?.cancel()
+        private func scheduleFadeCheck(delay: TimeInterval) {
             let work = DispatchWorkItem { [weak self] in
                 guard let self else { return }
+                self.fade = nil
+                let remaining = self.fadeDeadline - CFAbsoluteTimeGetCurrent()
+                if remaining > 0.02 {
+                    self.scheduleFadeCheck(delay: remaining)
+                    return
+                }
                 self.showing = false
                 NSAnimationContext.runAnimationGroup { context in
                     context.duration = 0.25
@@ -955,7 +989,7 @@ private struct OverlayScrollers: NSViewRepresentable {
                 }
             }
             fade = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + Self.linger, execute: work)
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
         }
     }
 }
@@ -1508,41 +1542,11 @@ private struct ResultList: View {
 
     @Environment(\.panelTheme) private var theme
 
-    /// The blocks, each carrying the identity of the row it opens.
-    ///
-    /// A block's place in the array is not an identity — inserting one entry at the top
-    /// renumbers every block below it — so transitions and `scrollTo` are keyed to the
-    /// record that opens it, which is stable across every rebuild that did not remove it.
-    ///
-    /// Read from one value, so the arrangement and the rows it indexes into cannot
-    /// disagree — see `ClipboardPanelModel.PanelList`. Clamped as well, because the
-    /// consequence of them disagreeing is not a wrong pixel but an index out of range,
-    /// and that is worth two defences rather than one.
-    private var laidOut: [(block: ClipPanelBlock, id: UUID)] {
-        let list = model.list
-        return list.blocks.compactMap { block in
-            guard list.records.indices.contains(block.start) else { return nil }
-            guard let clamped = clamp(block, to: list.records.count) else { return nil }
-            return (clamped, list.records[block.start].id)
-        }
-    }
-
-    private func clamp(_ block: ClipPanelBlock, to count: Int) -> ClipPanelBlock? {
-        switch block {
-        case .row(let index):
-            return index < count ? block : nil
-        case .grid(let range):
-            let end = min(range.upperBound, count)
-            guard end > range.lowerBound else { return nil }
-            return end == range.upperBound ? block : .grid(range.lowerBound..<end)
-        }
-    }
-
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(spacing: 5) {
-                    ForEach(laidOut, id: \.id) { entry in
+                    ForEach(model.list.laidOut, id: \.id) { entry in
                         // The header rides along with the block it opens rather than
                         // being an element of its own, so the enumeration the rest of the
                         // panel indexes into stays one entry per record.
@@ -1554,9 +1558,7 @@ private struct ResultList: View {
                             case .row(let index):
                                 row(at: index)
                             case .grid(let range):
-                                ImageGridBlock(
-                                    range: range, model: model, actions: actions
-                                )
+                                grid(for: range)
                             }
                         }
                         .id(entry.id)
@@ -1636,6 +1638,34 @@ private struct ResultList: View {
     }
 
     @ViewBuilder
+    private func grid(for range: Range<Int>) -> some View {
+        let isQueueTab = model.filter == .queue
+        let canReorderPinned = model.canReorderPinned
+        let cells: [ImageGridCellData] = range.compactMap { index in
+            guard model.results.indices.contains(index) else { return nil }
+            let record = model.results[index]
+            return ImageGridCellData(
+                index: index,
+                record: record,
+                selected: index == model.selectedIndex,
+                ordinal: model.checkedOrdinal(of: record.id),
+                visualState: model.visualState(for: record),
+                spokenTime: model.voiceOverEnabled ? model.presentation(for: record).spokenTime : nil,
+                isQueueTab: isQueueTab,
+                canReorderPinned: canReorderPinned
+            )
+        }
+        ImageGridBlock(
+            range: range,
+            cells: cells,
+            theme: theme,
+            model: model,
+            actions: actions
+        )
+        .equatable()
+    }
+
+    @ViewBuilder
     private func rowBody(_ record: ClipRecord, at index: Int) -> some View {
         ResultRow(
             record: record,
@@ -1648,8 +1678,7 @@ private struct ResultList: View {
             terms: model.highlightTerms,
             context: model.contexts[record.id],
             matchNote: model.visibleMatchExplanation(for: record.id),
-            // Worked out once per published list rather than per row per frame — see
-            // `RowPresentation`.
+            // Worked out lazily per record and cached by digest — see `RowPresentation`.
             presentation: model.presentation(for: record),
             // How much text the row can fit, so it shows as many lines of the entry as
             // there are rather than a fixed one — and so a text entry that fits is the
@@ -1661,16 +1690,18 @@ private struct ResultList: View {
             // promise that everything the row draws from is in these properties.
             theme: theme,
             reduceMotion: model.reduceMotion,
+            isQueueTab: model.filter == .queue,
+            canReorderPinned: model.canReorderPinned,
+            model: model,
+            actions: actions,
             onPin: { actions.togglePinRow(index) },
             onDelete: { actions.deleteRow(index) },
             onDequeue: { actions.dequeueRow(index) }
         )
-        // The list is rebuilt whenever anything at all in the panel changes — a
-        // thumbnail landing, a tab count, the pointer crossing one row twenty rows away.
-        // This is what stops each of those from re-deriving every visible row: the row
-        // compares equal, and its body is not run.
+        // Both `ResultRow` and its `ClipRowBehaviour` (including the 15+ context menu
+        // buttons and drop/drag modifiers) sit inside this `.equatable()` boundary so
+        // hover/selection changes only rebuild the 1–2 affected rows.
         .equatable()
-        .modifier(ClipRowBehaviour(model: model, actions: actions, record: record, index: index))
     }
 }
 
@@ -1708,14 +1739,17 @@ enum ClipVisualStateComparison {
 private struct ClipRowBehaviour: ViewModifier {
     /// Held, not observed. Everything this modifier *draws* comes from the row it wraps,
     /// which is `Equatable` and compared; what it needs the model for is the drop
-    /// delegate, the two appearance callbacks and the context menu, all of which read the
-    /// model at the moment they run rather than when the view is built. Observing it here
-    /// would put a per-row invalidation back on every change the panel publishes — the
-    /// context menu alone is twenty-odd buttons per row.
+    /// delegate and appearance callbacks, all of which read the model when they run
+    /// rather than when the view is built.
     let model: ClipboardPanelModel
     let actions: ClipboardPanelActions
     let record: ClipRecord
     let index: Int
+    let isQueueTab: Bool
+    let canReorderPinned: Bool
+    /// Optional local hover state sink (used by `ResultRow` so each row registers only
+    /// ONE `.onHover` tracking area instead of two).
+    var onHoverChange: ((Bool) -> Void)? = nil
 
     /// The kinds whose content is text, and so can be rewritten on the way out.
     private static let textual: Set<ClipKind> = [.text, .richText, .url]
@@ -1735,9 +1769,10 @@ private struct ClipRowBehaviour: ViewModifier {
                 of: clipRowDropTypes,
                 delegate: ClipDropTarget(index: index, model: model, actions: actions)
             )
-            // The selection follows the pointer, so what ↩ or a click acts on is always
-            // the row being looked at.
+            // Single hover handler per row: updates local hover UI (if any) and notifies
+            // the controller in one pass.
             .onHover { inside in
+                onHoverChange?(inside)
                 if inside { actions.hoverIndex(index) } else { actions.hoverEnded(index) }
             }
             // What a click means depends on the modifiers held, and reading those is not
@@ -1786,7 +1821,7 @@ private struct ClipRowBehaviour: ViewModifier {
                 // On the queue tab the useful queue actions are the ones that reorder
                 // it; "加入批量队列" there would only move the row to the end, which is
                 // not what anyone means by it.
-                if model.filter == .queue {
+                if isQueueTab {
                     Button("移出队列") { actions.removeFromQueue(record.id) }
                     Button("上移") { actions.moveInQueue(record.id, true) }
                     Button("下移") { actions.moveInQueue(record.id, false) }
@@ -1801,7 +1836,7 @@ private struct ClipRowBehaviour: ViewModifier {
                 // anyone not using a pointer — and the only way VoiceOver has of making
                 // it at all. Offered only where the list *is* the band: see
                 // `canReorderPinned`.
-                if model.canReorderPinned {
+                if canReorderPinned {
                     Button("上移") { actions.reorderPinned(index, true) }
                     Button("下移") { actions.reorderPinned(index, false) }
                 }
@@ -1830,10 +1865,7 @@ private struct ClipRowDragSource: ViewModifier {
             content.overlay(
                 MultiFileDragBridge(
                     makePrimary: { actions.dragBegan(record) },
-                    activate: { actions.activateRow(index) },
-                    hover: { inside in
-                        if inside { actions.hoverIndex(index) } else { actions.hoverEnded(index) }
-                    }
+                    activate: { actions.activateRow(index) }
                 )
             )
         } else {
@@ -1845,31 +1877,26 @@ private struct ClipRowDragSource: ViewModifier {
 private struct MultiFileDragBridge: NSViewRepresentable {
     let makePrimary: () -> NSItemProvider
     let activate: () -> Void
-    let hover: (Bool) -> Void
 
     func makeNSView(context: Context) -> MultiFileDragNSView {
         let view = MultiFileDragNSView()
         view.makePrimary = makePrimary
         view.activate = activate
-        view.hover = hover
         return view
     }
 
     func updateNSView(_ view: MultiFileDragNSView, context: Context) {
         view.makePrimary = makePrimary
         view.activate = activate
-        view.hover = hover
     }
 }
 
 final class MultiFileDragNSView: NSView, NSDraggingSource {
     var makePrimary: (() -> NSItemProvider)?
     var activate: (() -> Void)?
-    var hover: ((Bool) -> Void)?
 
     private var mouseDownPoint: NSPoint?
     private var startedDragging = false
-    private var tracking: NSTrackingArea?
     private var activePrimary: NSItemProvider?
     /// Test seam for exercising the real `hitTest` override without dispatching a
     /// synthetic application event. Production always reads AppKit's current event.
@@ -1877,21 +1904,8 @@ final class MultiFileDragNSView: NSView, NSDraggingSource {
 
     override var acceptsFirstResponder: Bool { false }
 
-    override func updateTrackingAreas() {
-        if let tracking { removeTrackingArea(tracking) }
-        let next = NSTrackingArea(
-            rect: bounds,
-            options: [.activeInKeyWindow, .mouseEnteredAndExited, .inVisibleRect],
-            owner: self,
-            userInfo: nil
-        )
-        addTrackingArea(next)
-        tracking = next
-        super.updateTrackingAreas()
-    }
-
-    /// Leave scrolling, context menus and incoming drop hit-testing to the SwiftUI row
-    /// underneath. Only the left-button sequence is owned by this bridge.
+    /// Leave hover, scrolling, context menus and incoming drop hit-testing to the
+    /// SwiftUI row underneath. Only the left-button sequence is owned by this bridge.
     func containsLocalPoint(_ point: NSPoint) -> Bool { bounds.contains(point) }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
@@ -1906,9 +1920,6 @@ final class MultiFileDragNSView: NSView, NSDraggingSource {
             return nil
         }
     }
-
-    override func mouseEntered(with event: NSEvent) { hover?(true) }
-    override func mouseExited(with event: NSEvent) { hover?(false) }
 
     override func mouseDown(with event: NSEvent) {
         mouseDownPoint = convert(event.locationInWindow, from: nil)
@@ -1996,6 +2007,12 @@ private struct ResultRow: View, Equatable {
     let textWidth: CGFloat
     let theme: ClipPanelTheme
     let reduceMotion: Bool
+    let isQueueTab: Bool
+    let canReorderPinned: Bool
+    /// Held, not observed — forwarded to `ClipRowBehaviour` inside this `.equatable()`
+    /// boundary so unrelated hover/selection updates never rebuild row menus or handlers.
+    let model: ClipboardPanelModel
+    let actions: ClipboardPanelActions
     /// The hover buttons. One row each, never the ticked set — see `act(onRow:_:)`.
     let onPin: () -> Void
     let onDelete: () -> Void
@@ -2006,21 +2023,14 @@ private struct ResultRow: View, Equatable {
 
     /// Everything the row is drawn from, and nothing else.
     ///
-    /// The three closures are deliberately not compared — closures cannot be, and these
-    /// are rebuilt identical on every pass. `record` carries its own `==`, which compares
-    /// the identity, the date, the star and the digest; the digest is what stands in for
-    /// the body, so an entry rewritten in the editor is not equal to itself before the
-    /// edit. `visualState` is compared by which case it is and, for a decoded picture, by
-    /// the identity of the image object — a thumbnail that has been replaced has to
-    /// redraw, and comparing two `NSImage`s any other way would mean comparing pixels.
+    /// The closures and model reference are deliberately not compared — everything this
+    /// row and its context menu draw or branch on is compared below. `record` carries its
+    /// own `==`, which compares the identity, the date, the star and the digest; the
+    /// digest is what stands in for the body, so an entry rewritten in the editor is not
+    /// equal to itself before the edit. `visualState` is compared by which case it is
+    /// and, for a decoded picture, by the identity of the image object.
     static func == (lhs: ResultRow, rhs: ResultRow) -> Bool {
         lhs.record == rhs.record
-            // `ClipRecord`'s own `==` is identity, date, star and digest — enough to know
-            // it is the same entry, but not everything this row *draws*. These five all
-            // pick a shape rather than a string: the gutter mark, the typeface, the
-            // swatch, the warning triangle, and how long the entry is before the row has
-            // to cut it off at three lines. In practice a digest carries them, but "in
-            // practice" is how a row ends up drawn as the wrong kind of thing.
             && lhs.record.kind == rhs.record.kind
             && lhs.record.preview == rhs.record.preview
             && lhs.record.contentTag == rhs.record.contentTag
@@ -2035,13 +2045,11 @@ private struct ResultRow: View, Equatable {
             && lhs.context == rhs.context
             && lhs.matchNote == rhs.matchNote
             && lhs.presentation == rhs.presentation
-            // How much text fits decides how many lines a text row shows. The panel's
-            // width rarely moves, but a row that kept showing one line after it did would
-            // keep claiming an entry had been cut off when it had not, and the other way
-            // round.
             && lhs.textWidth == rhs.textWidth
             && lhs.theme == rhs.theme
             && lhs.reduceMotion == rhs.reduceMotion
+            && lhs.isQueueTab == rhs.isQueueTab
+            && lhs.canReorderPinned == rhs.canReorderPinned
             && ClipVisualStateComparison.same(lhs.visualState, rhs.visualState)
     }
 
@@ -2054,19 +2062,32 @@ private struct ResultRow: View, Equatable {
     private static let cornerRadius: CGFloat = 12
 
     var body: some View {
-        HStack(alignment: alignment, spacing: 12) {
+        // Compute wrapped line count ONCE per body evaluation instead of 5× across
+        // alignment, padding, content, and rowEnd.
+        let lines = computedTextLines
+        let isMultiline = lines > 1
+        let rowAlignment: VerticalAlignment = (isMultiline || secondLine != nil) ? .top : .center
+        let rowVerticalPadding: CGFloat = {
+            switch style {
+            case .image: return 7
+            case .colour: return 6
+            default: return (isMultiline || secondLine != nil) ? 10 : 9
+            }
+        }()
+
+        HStack(alignment: rowAlignment, spacing: 12) {
             if let queuePosition {
                 Text("\(queuePosition)")
                     .font(.system(size: 11, weight: .bold, design: .rounded))
                     .foregroundStyle(theme.accent)
                     .frame(width: 14, alignment: .trailing)
             }
-            content
-            rowEnd
+            content(textLines: lines)
+            rowEnd(alignment: rowAlignment)
         }
         .padding(.leading, Self.leadingInset)
         .padding(.trailing, 10)
-        .padding(.vertical, verticalPadding)
+        .padding(.vertical, rowVerticalPadding)
         // What kind of text this is, as a colour down the row's leading edge. There was
         // a mark here — an 「Aa」, a chevron, a letter in a tile, an extension plate, for a
         // while the icon of the application it came from — and a column of five kinds of
@@ -2100,7 +2121,6 @@ private struct ResultRow: View, Equatable {
             // whiter than its neighbours.
             shadow: selected ? theme.selectionShadow : .clear
         )
-        .onHover { hovering = $0 }
         // One element per row, or VoiceOver would walk the icon, the two labels and each
         // badge separately and never say what the row *is*.
         .accessibilityElement(children: .combine)
@@ -2119,42 +2139,34 @@ private struct ResultRow: View, Equatable {
                 Button("移出队列", action: onDequeue)
             }
         }
+        .modifier(
+            ClipRowBehaviour(
+                model: model,
+                actions: actions,
+                record: record,
+                index: index,
+                isQueueTab: isQueueTab,
+                canReorderPinned: canReorderPinned,
+                onHoverChange: { inside in
+                    if hovering != inside { hovering = inside }
+                }
+            )
+        )
     }
 
     // MARK: Shape
-
-    /// A text row that has more than one line, or one carrying a search snippet, is taller
-    /// than its gutter mark: the mark belongs at the top of it rather than floating in the
-    /// middle of a paragraph.
-    private var alignment: VerticalAlignment {
-        (isMultiline || secondLine != nil) ? .top : .center
-    }
-
-    private var verticalPadding: CGFloat {
-        switch style {
-        case .image: return 7
-        case .colour: return 6
-        default: return isMultiline || secondLine != nil ? 10 : 9
-        }
-    }
 
     /// How many lines of a text entry this row shows: as many as the entry needs, up to
     /// three. A one-line entry stays one line, two stay two, and anything longer is cut at
     /// three and left to the preview card — which is opened for exactly the entries this
     /// cuts off, and no others.
-    ///
-    /// The count comes from the entry itself and the width the row was offered, not from
-    /// whether the row is selected. Every row used to be one line and only the selected
-    /// one expanded, which meant the list could not be read without walking it; a row that
-    /// shows what it holds is a list you can read by looking at it.
-    private var textLines: Int {
+    private var computedTextLines: Int {
         guard style == .text || style == .code, textWidth > 0 else { return 1 }
         return min(
-            ClipRowTextMetrics.lineCount(displayTitle, width: textWidth),
+            ClipRowTextMetrics.lineCount(for: record, text: displayTitle, width: textWidth),
             ClipRowTextMetrics.lineLimit
         )
     }
-    private var isMultiline: Bool { style == .text || style == .code ? textLines > 1 : false }
 
     private enum Style { case text, code, link, file, colour, image }
 
@@ -2242,7 +2254,7 @@ private struct ResultRow: View, Equatable {
     // MARK: Content
 
     @ViewBuilder
-    private var content: some View {
+    private func content(textLines: Int) -> some View {
         switch style {
         case .image:
             imageContent
@@ -2468,7 +2480,7 @@ private struct ResultRow: View, Equatable {
     /// The ⌘n cap is the piece that genuinely gives way, and it is the right one: it
     /// belongs to the keyboard, and the pointer being on the row is proof the keyboard is
     /// not what is being used.
-    private var rowEnd: some View {
+    private func rowEnd(alignment: VerticalAlignment) -> some View {
         Group {
             if hovering {
                 HStack(spacing: 2) {
@@ -2542,21 +2554,120 @@ private struct ResultRow: View, Equatable {
     }
 }
 
-/// A run of pictures, drawn as a contact sheet.
-///
-/// Ten screenshots in a row is the case the old list handled worst: ten near-identical
-/// stripes, each with a 34pt grey square, none of them telling you which was which
-/// without hovering every one. Three across, at four-by-three, they are recognisable
-/// from the list itself — and a ⌘-drag across them selects a set the way selecting
-/// pictures works everywhere else on the machine.
-private struct ImageGridBlock: View {
-    let range: Range<Int>
-    @ObservedObject var model: ClipboardPanelModel
+/// Cached `NSColor` conversion of `theme.accent` so `ImageGridBlock` never allocates
+/// a fresh `NSColor(Color)` bridge object per sheet per render pass.
+private enum ThemeAccentCache {
+    nonisolated(unsafe) private static var last: (theme: ClipPanelTheme, color: NSColor)?
+
+    static func nsColor(for theme: ClipPanelTheme) -> NSColor {
+        if let last, last.theme == theme { return last.color }
+        let converted = NSColor(theme.accent)
+        last = (theme, converted)
+        return converted
+    }
+}
+
+private struct ImageGridCellData: Equatable {
+    let index: Int
+    let record: ClipRecord
+    let selected: Bool
+    let ordinal: Int?
+    let visualState: ClipVisualState
+    let spokenTime: String?
+    let isQueueTab: Bool
+    let canReorderPinned: Bool
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.index == rhs.index
+            && lhs.record == rhs.record
+            && lhs.record.kind == rhs.record.kind
+            && lhs.record.sourceName == rhs.record.sourceName
+            && lhs.record.oversized == rhs.record.oversized
+            && lhs.selected == rhs.selected
+            && lhs.ordinal == rhs.ordinal
+            && lhs.spokenTime == rhs.spokenTime
+            && lhs.isQueueTab == rhs.isQueueTab
+            && lhs.canReorderPinned == rhs.canReorderPinned
+            && ClipVisualStateComparison.same(lhs.visualState, rhs.visualState)
+    }
+}
+
+private struct ImageGridCell: View, Equatable {
+    let data: ImageGridCellData
+    let positionInSheet: Int
+    let theme: ClipPanelTheme
+    let model: ClipboardPanelModel
     let actions: ClipboardPanelActions
 
-    @Environment(\.panelTheme) private var theme
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.data == rhs.data
+            && lhs.positionInSheet == rhs.positionInSheet
+            && lhs.theme == rhs.theme
+    }
 
-    private static let gap: CGFloat = 8
+    var body: some View {
+        ClipThumbnail(record: data.record, state: data.visualState, theme: theme)
+            .overlay(
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .strokeBorder(
+                        data.ordinal != nil
+                            ? theme.accent
+                            : (data.selected ? theme.selectionBorder : .clear),
+                        lineWidth: data.ordinal != nil ? 2 : 1.5
+                    )
+            )
+            .overlay(alignment: .topTrailing) {
+                if let ordinal = data.ordinal {
+                    Text("\(ordinal)")
+                        .font(.system(size: 9, weight: .heavy))
+                        .foregroundStyle(theme.dark ? Color(white: 0.07) : .white)
+                        .padding(.horizontal, 3)
+                        .frame(minWidth: 15, minHeight: 15)
+                        .background(Capsule().fill(theme.accent))
+                        .padding(4)
+                }
+            }
+            // Only on the picked ones. A `shadow` modifier costs an offscreen pass
+            // whether or not its colour is visible, and this one sat on every cell of
+            // every sheet, redrawn whenever anything in the panel published a change.
+            .modifier(SelectedGlow(active: data.ordinal != nil, colour: theme.accent))
+            .modifier(
+                ClipRowBehaviour(
+                    model: model,
+                    actions: actions,
+                    record: data.record,
+                    index: data.index,
+                    isQueueTab: data.isQueueTab,
+                    canReorderPinned: data.canReorderPinned
+                )
+            )
+            .accessibilityLabel(thumbnailLabel)
+    }
+
+    private var thumbnailLabel: String {
+        var parts = ["图片", "第 \(positionInSheet + 1) 张"]
+        if let name = data.record.sourceName, !name.isEmpty { parts.append(name) }
+        if let age = data.spokenTime { parts.append(age) }
+        if let ordinal = data.ordinal { parts.append("已选中，第 \(ordinal) 个") }
+        return parts.joined(separator: "，")
+    }
+}
+
+/// A run of pictures, drawn as a contact sheet.
+///
+/// Value-driven and `Equatable` without observing `model` directly so hovering unrelated
+/// rows never rebuilds the sheet or its 12 cells' context menus.
+private struct ImageGridBlock: View, Equatable {
+    let range: Range<Int>
+    let cells: [ImageGridCellData]
+    let theme: ClipPanelTheme
+    /// Held, not observed — used only for marquee registration and rubber-band callbacks.
+    let model: ClipboardPanelModel
+    let actions: ClipboardPanelActions
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.range == rhs.range && lhs.theme == rhs.theme && lhs.cells == rhs.cells
+    }
 
     var body: some View {
         ImageGridSizingLayout(count: range.count) {
@@ -2571,44 +2682,34 @@ private struct ImageGridBlock: View {
                     metrics: metrics
                 )
                 ZStack(alignment: .topLeading) {
-                    ForEach(Array(range), id: \.self) { index in
-                        cell(at: index, metrics: metrics)
-                            .frame(width: metrics.cellWidth, height: metrics.cellHeight)
-                            .offset(
-                                x: metrics.origin(of: index - range.lowerBound).x,
-                                y: metrics.origin(of: index - range.lowerBound).y
-                            )
+                    ForEach(cells, id: \.index) { cellData in
+                        let offset = cellData.index - range.lowerBound
+                        ImageGridCell(
+                            data: cellData,
+                            positionInSheet: offset,
+                            theme: theme,
+                            model: model,
+                            actions: actions
+                        )
+                        .equatable()
+                        .frame(width: metrics.cellWidth, height: metrics.cellHeight)
+                        .offset(
+                            x: metrics.origin(of: offset).x,
+                            y: metrics.origin(of: offset).y
+                        )
                     }
                     // Over the cells, and transparent to everything except a ⌘-drag — see
-                    // `GridMarqueeView`. A SwiftUI gesture could not be used here: the cells
-                    // are drag *sources*, and a rubber band and an `.onDrag` competing for
-                    // the same button would make one of them unreliable.
-                    //
-                    // It takes the sheet's range and a click callback because claiming a
-                    // ⌘-press is what stops the cells' own tap gesture from ever firing:
-                    // the press that turns out not to be a drag has to be handed back as
-                    // an activation, or ⌘-click stops pasting anything in a contact sheet.
+                    // `GridMarqueeView`.
                     GridMarqueeView(
                         metrics: metrics,
                         origin: registration.frame.origin,
                         range: range,
-                        accent: NSColor(theme.accent),
+                        accent: ThemeAccentCache.nsColor(for: theme),
                         onSelect: { band in model.applyMarquee(band) },
                         onClear: { model.setChecked([]) },
                         onClick: { index in actions.activateRow(index) }
                     )
                 }
-                // Registered rather than published: this is a plain dictionary write on the
-                // model, read only while a band is actually being dragged. It has to follow
-                // the sheet as the list scrolls, which is why it is not only `onAppear`.
-                //
-                // The whole registration is watched, not just the frame. Deleting a picture
-                // inside a long run shortens this block — `12..<17` becomes `12..<16` — while
-                // leaving its first row, and so its view identity, alone: no `onAppear`. Five
-                // pictures and four are both two lines, so the frame does not move either. A
-                // frame-only watch would leave the model holding a range the list no longer
-                // has, which `sheetRegistrations` rightly refuses to trust, and the sheet
-                // would stop answering the rubber band until the panel was reopened.
                 .onAppear { model.registerSheet(registration) }
                 .onChange(of: registration) { model.registerSheet($0) }
                 .onDisappear { model.unregisterSheet(range) }
@@ -2618,60 +2719,6 @@ private struct ImageGridBlock: View {
         .padding(.bottom, 6)
         .accessibilityElement(children: .contain)
         .accessibilityLabel("\(range.count) 张图片")
-    }
-
-    @ViewBuilder
-    private func cell(at index: Int, metrics: ImageGridMetrics) -> some View {
-        if let record = model.results.indices.contains(index) ? model.results[index] : nil {
-            cell(record, at: index, metrics: metrics)
-        }
-    }
-
-    @ViewBuilder
-    private func cell(_ record: ClipRecord, at index: Int, metrics: ImageGridMetrics) -> some View {
-        let selected = index == model.selectedIndex
-        let ordinal = model.checkedOrdinal(of: record.id)
-        ClipThumbnail(record: record, state: model.visualState(for: record), theme: theme)
-            .overlay(
-                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .strokeBorder(
-                        ordinal != nil ? theme.accent : (selected ? theme.selectionBorder : .clear),
-                        lineWidth: ordinal != nil ? 2 : 1.5
-                    )
-            )
-            .overlay(alignment: .topTrailing) {
-                if let ordinal {
-                    Text("\(ordinal)")
-                        .font(.system(size: 9, weight: .heavy))
-                        .foregroundStyle(theme.dark ? Color(white: 0.07) : .white)
-                        .padding(.horizontal, 3)
-                        .frame(minWidth: 15, minHeight: 15)
-                        .background(Capsule().fill(theme.accent))
-                        .padding(4)
-                }
-            }
-            // Only on the picked ones. A `shadow` modifier costs an offscreen pass
-            // whether or not its colour is visible, and this one sat on every cell of
-            // every sheet, redrawn whenever anything in the panel published a change.
-            .modifier(SelectedGlow(active: ordinal != nil, colour: theme.accent))
-            .modifier(
-                ClipRowBehaviour(
-                    model: model, actions: actions, record: record, index: index
-                )
-            )
-            .accessibilityLabel(thumbnailLabel(record, index: index, ordinal: ordinal))
-    }
-
-    private func thumbnailLabel(_ record: ClipRecord, index: Int, ordinal: Int?) -> String {
-        var parts = ["图片", "第 \(index - range.lowerBound + 1) 张"]
-        if let name = record.sourceName, !name.isEmpty { parts.append(name) }
-        // Only where it will be read: the age is computed for the list exactly when
-        // VoiceOver is running — see `RowPresentation.spokenTime`. Every cell of every
-        // sheet asking `relativeTime` on every frame, for a string nobody was listening
-        // to, is a `DateFormatter` per old screenshot per pass.
-        if let age = model.presentation(for: record).spokenTime { parts.append(age) }
-        if let ordinal { parts.append("已选中，第 \(ordinal) 个") }
-        return parts.joined(separator: "，")
     }
 }
 
@@ -3093,6 +3140,9 @@ struct ClipboardPreviewView: View {
     /// only thing left in the panel that shows a relative time, so it is the only thing
     /// that has to be redrawn when "刚刚" becomes "1 分钟前" — see `PanelClock`.
     @ObservedObject private var clock: PanelClock
+    /// Tracks whether the preview card window is actually being shown so a hidden preview
+    /// never triggers payload loads, RTF parsing, or an animating `ProgressView()`.
+    @ObservedObject private var windowState: PreviewWindowState
     @State private var text: PreviewText?
     /// Built alongside the text rather than in `body`, because the attributed copy of a
     /// long document is not something to rebuild on every layout pass.
@@ -3118,20 +3168,30 @@ struct ClipboardPreviewView: View {
     /// The views below this one do read the environment, which `body` sets for them.
     private var theme: ClipPanelTheme { model.theme }
 
-    init(model: ClipboardPanelModel) {
+    init(
+        model: ClipboardPanelModel,
+        windowState: PreviewWindowState = PreviewWindowState(isShowing: true)
+    ) {
         self.model = model
         self.clock = model.previewClock
+        self.windowState = windowState
     }
 
     var body: some View {
         Group {
-            if let record = model.previewRecord {
+            if windowState.isShowing, let record = model.previewRecord {
                 VStack(alignment: .leading, spacing: 0) {
                     content(for: record)
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                         .clipped()
                     PanelHairline()
                     metadata(for: record)
+                }
+                .onDisappear {
+                    if let previous = paneRecord {
+                        model.paneVisualDidDisappear(previous)
+                        paneRecord = nil
+                    }
                 }
                 // The card is cut to its content, and this is how the content says how
                 // tall it came out — see `ClipboardPanelController.previewHeight`. Only a
@@ -3147,38 +3207,35 @@ struct ClipboardPreviewView: View {
                     highlighted = nil
                     rich = nil
                     loadedKey = nil
+                    guard windowState.isShowing else { return }
                     // Only for a card the keyboard is holding open. There the previewed
                     // row changes with every repeat of ↓, and without a pause each row
                     // passed would cost a disk read and a full text layout on the way.
-                    // The pointer needs no such thing: it has already waited — the card
-                    // is only moved once it has *settled* on a row, see
-                    // `ClipboardPanelModel.schedulePreviewSettle` — and pausing again
-                    // here was a second wait for the same reason, with the card standing
-                    // open and empty for the length of it.
                     if model.previewPinned {
                         try? await Task.sleep(nanoseconds: 60_000_000)
                     }
-                    guard !Task.isCancelled else { return }
-                    // The card's picture now comes from the row's own thumbnail, which is
-                    // already decoded, and the larger payload decode is asked for on
-                    // demand by `ImagePreview` once the picture is zoomed. All this task
-                    // has to do is retire the previous entry's larger bitmap, so a sweep
-                    // does not leave one per row crossed behind it.
+                    guard !Task.isCancelled, windowState.isShowing else { return }
+                    // Retire the previous entry's pane decode, then upgrade the current
+                    // image cleanly from its 320px/432px row thumbnail to the 720px
+                    // sidecar (still avoiding the full payload until zoomed).
                     if paneRecord?.id != record.id {
                         if let previous = paneRecord { model.paneVisualDidDisappear(previous) }
                         paneRecord = record
                     }
+                    if record.kind == .image, !record.oversized {
+                        model.paneVisualDidAppear(record, highDetail: false)
+                    }
                     // One read for both halves — see `ClipboardPanelModel.previewPayload`.
                     let loaded = await model.previewPayload(for: record)
-                    guard !Task.isCancelled else { return }
+                    guard !Task.isCancelled, windowState.isShowing else { return }
                     // The styled half is published before `text` rather than after, so a
                     // styled entry does not show one frame of flat text and then redraw
-                    // itself into the styled card. Until both have landed the pane stays
-                    // blank, which is what it does for every other row too.
-                    if let data = loaded.rich {
-                        rich = ClipRichText.render(data)
+                    // itself into the styled card. Rendered once and cached in
+                    // `model.previewCache` so revisits never re-parse RTF on main.
+                    if record.kind == .richText {
+                        rich = model.renderedRichText(for: record, from: loaded)
                     }
-                    guard !Task.isCancelled else { return }
+                    guard !Task.isCancelled, windowState.isShowing else { return }
                     text = loaded.text
                     loadedKey = loadKey(record)
                     // The preview is already capped at a couple of thousand characters,
@@ -3240,9 +3297,11 @@ struct ClipboardPreviewView: View {
                     image: thumbnail,
                     detail: detail,
                     openExternally: { model.openImageExternally(record) },
-                    onNeedDetail: { model.paneVisualDidAppear(record) }
+                    onNeedDetail: { model.paneVisualDidAppear(record, highDetail: true) }
                 )
             } else if case .unavailable(let failure) = model.visualState(for: record) {
+                notice(failure.message, detail: "原内容仍可复制或粘贴。", symbol: "photo.badge.exclamationmark")
+            } else if case .unavailable(let failure) = model.paneVisualState(for: record) {
                 notice(failure.message, detail: "原内容仍可复制或粘贴。", symbol: "photo.badge.exclamationmark")
             } else {
                 loadingNotice("正在准备图片预览", symbol: "photo")
@@ -3250,7 +3309,7 @@ struct ClipboardPreviewView: View {
         } else if let rich, record.kind == .richText {
             RichTextPreview(rendered: rich, sizeKey: loadedKey)
         } else if let value = colorValue(record) {
-            ColorPreview(value: value, model: model)
+            ColorPreview(value: value, copyPlainString: model.copyPlainString)
         } else if record.kind == .url {
             // No wait for the payload: the stored preview line already *is* the URL, so
             // the pane can be right on the first frame instead of blank for 60ms.
@@ -3261,6 +3320,7 @@ struct ClipboardPreviewView: View {
                 FilePreview(
                     asset: asset, terms: model.highlightTerms, sizeKey: loadKey(record)
                 )
+                .equatable()
             case .unavailable(let failure):
                 notice(
                     failure.message,
@@ -3273,11 +3333,17 @@ struct ClipboardPreviewView: View {
         } else if let text, !text.body.isEmpty {
             ScrollView {
                 VStack(alignment: .leading, spacing: 10) {
-                    Text(highlighted ?? AttributedString(text.body))
-                        .font(.system(size: design(record) == .monospaced ? 12 : 13, design: design(record)))
-                        .lineSpacing(4)
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Group {
+                        if let highlighted {
+                            Text(highlighted)
+                        } else {
+                            Text(text.body)
+                        }
+                    }
+                    .font(.system(size: design(record) == .monospaced ? 12 : 13, design: design(record)))
+                    .lineSpacing(4)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     if text.truncated {
                         Text("预览已截断 · 粘贴的仍是完整内容")
                             .font(.system(size: 10.5))
@@ -3346,8 +3412,7 @@ struct ClipboardPreviewView: View {
               let text, !text.body.isEmpty
         else { return nil }
         guard !text.truncated else { return "超过 \(text.body.count) 字符" }
-        let lines = text.body.split(separator: "\n", omittingEmptySubsequences: false).count
-        return "\(text.body.count) 字符 · \(lines) 行"
+        return "\(text.body.count) 字符 · \(text.lineCount) 行"
     }
 
     private func metadata(for record: ClipRecord) -> some View {
@@ -3604,7 +3669,7 @@ private struct RichTextPreview: View {
 /// the run of text they fall in, which would overwrite the very styling this pane exists
 /// to show. Of the two, the styling is what the plain-text pane cannot do — and a styled
 /// entry found by search still shows its hit highlighted in the row that led here.
-private enum ClipRichText {
+enum ClipRichText {
     struct Rendered {
         var text: AttributedString
         var truncated: Bool
@@ -3645,7 +3710,7 @@ private enum ClipRichText {
             if let underline = attributes[.underlineStyle] as? Int, underline != 0 {
                 piece.underlineStyle = .single
             }
-            result += piece
+            result.append(piece)
         }
         return Rendered(text: result, truncated: truncated)
     }
@@ -3654,7 +3719,7 @@ private enum ClipRichText {
 /// A colour big enough to judge, and the three notations people go on to paste.
 private struct ColorPreview: View {
     let value: ClipColorValue
-    @ObservedObject var model: ClipboardPanelModel
+    let copyPlainString: (String) -> Void
 
     private var formats: [(name: String, text: String)] {
         [("HEX", value.hexString), ("RGB", value.rgbString), ("HSL", value.hslString)]
@@ -3682,7 +3747,7 @@ private struct ColorPreview: View {
                             .textSelection(.enabled)
                         Spacer(minLength: 6)
                         Button {
-                            model.copyPlainString(format.text)
+                            copyPlainString(format.text)
                         } label: {
                             Image(systemName: "doc.on.doc")
                                 .font(.system(size: 11))
@@ -3788,48 +3853,70 @@ enum ClipByteSize {
     }
 }
 
-private struct FilePreview: View {
+private struct FilePreview: View, Equatable {
     private let rows: [Row]
+    private let terms: [String]
     private let overflow: Int
     private let thumbnail: NSImage?
     private let sizeKey: String?
 
-    private struct Row: Identifiable {
+    private struct Row: Identifiable, Equatable {
         let id: Int
-        /// Marked up here rather than in `body`: the hit inside a long path is exactly
-        /// what the search was for, and a name shown plain would look like a miss.
-        let name: AttributedString
-        let directory: AttributedString
+        let nameText: String
+        let directoryText: String
+        let highlightedName: AttributedString?
+        let highlightedDirectory: AttributedString?
         let missing: Bool
         let icon: NSImage
         /// Pre-decided by `ClipFilePreviewEntry.badge`, so a row that knows nothing about
         /// where its file lives shows nothing rather than claiming 「网络卷」.
         let badge: ClipFileBadge?
+
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.id == rhs.id
+                && lhs.nameText == rhs.nameText
+                && lhs.directoryText == rhs.directoryText
+                && lhs.missing == rhs.missing
+                && lhs.icon === rhs.icon
+                && lhs.badge == rhs.badge
+        }
+    }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.sizeKey == rhs.sizeKey
+            && lhs.terms == rhs.terms
+            && lhs.overflow == rhs.overflow
+            && lhs.thumbnail === rhs.thumbnail
+            && lhs.rows == rhs.rows
     }
 
     init(asset: ClipPreviewAsset, terms: [String], sizeKey: String?) {
         self.sizeKey = sizeKey
+        self.terms = terms
         thumbnail = asset.image
         overflow = asset.overflowFileCount
+        let hasTerms = !terms.isEmpty
         rows = asset.files.map { entry in
-            return Row(
+            Row(
                 id: entry.id,
-                name: ClipHighlight.make(
+                nameText: entry.name,
+                directoryText: entry.directory,
+                highlightedName: hasTerms ? ClipHighlight.make(
                     entry.name,
                     terms: terms,
                     emphasis: .system(size: 12.5, weight: .semibold),
                     plain: entry.missing ? .red : .primary,
                     dimmed: entry.missing ? .red : .primary,
                     accent: .accentColor
-                ),
-                directory: ClipHighlight.make(
+                ) : nil,
+                highlightedDirectory: hasTerms ? ClipHighlight.make(
                     entry.directory,
                     terms: terms,
                     emphasis: .system(size: 10, weight: .semibold),
                     plain: .secondary,
                     dimmed: .secondary,
                     accent: .accentColor
-                ),
+                ) : nil,
                 missing: entry.missing,
                 icon: entry.icon,
                 badge: entry.badge
@@ -3858,10 +3945,17 @@ private struct FilePreview: View {
 
                         VStack(alignment: .leading, spacing: 1) {
                             HStack(spacing: 5) {
-                                Text(row.name)
-                                    .font(.system(size: 12.5))
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
+                                Group {
+                                    if let highlightedName = row.highlightedName {
+                                        Text(highlightedName)
+                                    } else {
+                                        Text(row.nameText)
+                                            .foregroundStyle(row.missing ? Color.red : Color.primary)
+                                    }
+                                }
+                                .font(.system(size: 12.5))
+                                .lineLimit(1)
+                                .truncationMode(.middle)
                                 switch row.badge {
                                 case .missing:
                                     Text("已不存在")
@@ -3885,10 +3979,17 @@ private struct FilePreview: View {
                                     EmptyView()
                                 }
                             }
-                            Text(row.directory)
-                                .font(.system(size: 10))
-                                .lineLimit(1)
-                                .truncationMode(.head)
+                            Group {
+                                if let highlightedDirectory = row.highlightedDirectory {
+                                    Text(highlightedDirectory)
+                                } else {
+                                    Text(row.directoryText)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            .font(.system(size: 10))
+                            .lineLimit(1)
+                            .truncationMode(.head)
                         }
                         Spacer(minLength: 0)
                     }

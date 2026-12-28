@@ -18,7 +18,7 @@ final class ClipEditorModel: ObservableObject {
 
     var finish: (ClipEditorOutcome) -> Void = { _ in }
 
-    var canSave: Bool { !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    var canSave: Bool { text.contains { !$0.isWhitespace && !$0.isNewline } }
 }
 
 /// A titled panel rather than the borderless kind the list uses: this one is a document
@@ -32,12 +32,14 @@ final class ClipEditorPanel: NSPanel {
 
 /// Opens the 「编辑…」 window and reports back exactly once.
 ///
-/// The window is built lazily and then kept, so reopening it costs nothing and it comes
-/// back where the user last dragged it.
+/// The window is built lazily when opened and torn down on close — remembering only its
+/// last screen frame so reopening restores where the user dragged it without retaining
+/// the editor's backing store, `NSTextView`, or up to 20 MB of edited text in memory.
 final class ClipEditorController {
     private let log = Logger(subsystem: Hyper.subsystem, category: "clipboard.editor")
 
     private var panel: ClipEditorPanel?
+    private var savedFrame: NSRect?
     private let model = ClipEditorModel()
     private var completion: ((ClipEditorOutcome) -> Void)?
     private var keyMonitor: Any?
@@ -45,7 +47,7 @@ final class ClipEditorController {
 
     private static let size = NSSize(width: 480, height: 320)
 
-    /// Whether an edit is on screen. Every way out of a session orders the window out,
+    /// Whether an edit is on screen. Every way out of a session tears the window down,
     /// so this answers "is someone in the middle of editing" as well.
     var isVisible: Bool { panel?.isVisible ?? false }
 
@@ -75,7 +77,12 @@ final class ClipEditorController {
         // An accessory app has no Dock icon, so nothing brings this forward on its own —
         // and a window that never becomes key is a text editor you cannot type into.
         NSApp.activate(ignoringOtherApps: true)
-        if !panel.isVisible { panel.center() }
+        if let savedFrame,
+           NSScreen.screens.contains(where: { $0.visibleFrame.intersects(savedFrame) }) {
+            panel.setFrame(savedFrame, display: false)
+        } else if !panel.isVisible {
+            panel.center()
+        }
         panel.makeKeyAndOrderFront(nil)
         installKeyMonitor()
     }
@@ -95,7 +102,7 @@ final class ClipEditorController {
             contentRect: NSRect(origin: .zero, size: Self.size),
             styleMask: [.titled, .closable, .utilityWindow],
             backing: .buffered,
-            defer: false
+            defer: true
         )
         panel.title = "编辑内容"
         panel.isFloatingPanel = true
@@ -108,7 +115,7 @@ final class ClipEditorController {
         // window and leave the caller's completion hanging.
         closeObserver = NotificationCenter.default.addObserver(
             forName: NSWindow.willCloseNotification, object: panel, queue: .main
-        ) { [weak self] _ in self?.finish(.cancelled) }
+        ) { [weak self] _ in self?.finish(.cancelled, fromWindowClose: true) }
 
         self.panel = panel
         return panel
@@ -155,9 +162,26 @@ final class ClipEditorController {
     /// The teardown runs on every arrival and only the callback is guarded: a window
     /// closed with no session behind it would otherwise leave the key monitor installed,
     /// swallowing Escape and ⌘↩ for as long as the editor stayed key.
-    private func finish(_ outcome: ClipEditorOutcome) {
+    private func finish(_ outcome: ClipEditorOutcome, fromWindowClose: Bool = false) {
         removeKeyMonitor()
-        panel?.orderOut(nil)
+        if let closeObserver {
+            NotificationCenter.default.removeObserver(closeObserver)
+            self.closeObserver = nil
+        }
+        let closingPanel = panel
+        if let closingPanel {
+            savedFrame = closingPanel.frame
+        }
+        panel = nil
+        model.text = ""
+        if let closingPanel {
+            if !fromWindowClose {
+                closingPanel.close()
+            }
+            DispatchQueue.main.async {
+                closingPanel.contentView = nil
+            }
+        }
         guard let completion else { return }
         self.completion = nil
         completion(outcome)

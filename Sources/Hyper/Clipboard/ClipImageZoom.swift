@@ -1,4 +1,5 @@
 import AppKit
+import QuartzCore
 import SwiftUI
 
 /// The transform a previewed picture is drawn with, as plain values.
@@ -153,7 +154,8 @@ final class ClipZoomableImageView: NSView {
     var image: NSImage? {
         didSet {
             guard image !== oldValue else { return }
-            needsDisplay = true
+            updateImageContents()
+            updateImageLayerFrame()
         }
     }
 
@@ -166,7 +168,8 @@ final class ClipZoomableImageView: NSView {
             guard recordID != oldValue else { return }
             zoom.reset()
             reported = ReportedZoom(isZoomed: false, percent: 100)
-            needsDisplay = true
+            endDrag()
+            updateImageLayerFrame()
         }
     }
 
@@ -175,6 +178,7 @@ final class ClipZoomableImageView: NSView {
     /// invalidate a SwiftUI tree to redraw the same two digits.
     var onZoomChange: ((Bool, CGFloat) -> Void)?
 
+    private let imageLayer = CALayer()
     private var zoom = ClipImageZoom()
     private var trackingArea: NSTrackingArea?
     private var dragging = false
@@ -188,6 +192,34 @@ final class ClipZoomableImageView: NSView {
 
     /// Read-only for tests; the view is the only thing that mutates it outside them.
     var zoomState: ClipImageZoom { zoom }
+    var isDragging: Bool { dragging }
+    var isZoomed: Bool { zoom.isZoomed }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        configureLayers()
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        configureLayers()
+    }
+
+    private func configureLayers() {
+        let hostLayer = CALayer()
+        hostLayer.masksToBounds = true
+        imageLayer.minificationFilter = .trilinear
+        imageLayer.magnificationFilter = .linear
+        imageLayer.contentsGravity = .resize
+        imageLayer.isHidden = true
+        hostLayer.addSublayer(imageLayer)
+        // Layer-hosting: assigning `layer` before `wantsLayer = true` and disabling
+        // redraws eliminates the CPU CG Raster backing store entirely; Core Animation
+        // samples the `CGImage` directly on the GPU during zoom and pan.
+        self.layer = hostLayer
+        self.wantsLayer = true
+        self.layerContentsRedrawPolicy = .never
+    }
 
     override var isOpaque: Bool { false }
     /// The panel never takes key focus, so this view never needs to be a responder; it
@@ -198,21 +230,56 @@ final class ClipZoomableImageView: NSView {
     /// the zoom, which is the one gesture that has to survive that.
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
-    // MARK: - Drawing
+    // MARK: - Layer layout
 
-    override func draw(_ dirtyRect: NSRect) {
-        guard let image,
-              let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil),
-              let context = NSGraphicsContext.current?.cgContext
-        else { return }
+    override func layout() {
+        super.layout()
+        updateImageLayerFrame()
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        updateImageLayerFrame()
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        updateContentsScale()
+        updateImageLayerFrame()
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        updateContentsScale()
+    }
+
+    private func updateContentsScale() {
+        let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
+        layer?.contentsScale = scale
+        imageLayer.contentsScale = scale
+    }
+
+    private func updateImageContents() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if let image,
+           let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+            imageLayer.contents = cgImage
+            imageLayer.isHidden = false
+        } else {
+            imageLayer.contents = nil
+            imageLayer.isHidden = true
+        }
+        CATransaction.commit()
+    }
+
+    private func updateImageLayerFrame() {
+        guard let image else { return }
         let rect = zoom.drawnRect(viewSize: bounds.size, imageSize: image.size)
-        guard rect.width > 0, rect.height > 0 else { return }
-        context.saveGState()
-        // The picture is scaled up as often as down — a fit that has been zoomed, and a
-        // 1024px decode on a 920px card — which is where the default interpolation shows.
-        context.interpolationQuality = .high
-        context.draw(cgImage, in: rect)
-        context.restoreGState()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        imageLayer.frame = rect
+        CATransaction.commit()
     }
 
     // MARK: - The pointer
@@ -337,14 +404,14 @@ final class ClipZoomableImageView: NSView {
         let before = zoom
         zoom.pan(by: delta, viewSize: bounds.size, imageSize: image.size)
         guard zoom != before else { return }
-        needsDisplay = true
+        updateImageLayerFrame()
     }
 
     override func mouseUp(with event: NSEvent) {
         endDrag()
     }
 
-    private func endDrag() {
+    func endDrag() {
         dragging = false
         lastDragPoint = nil
         updateCursor()
@@ -358,7 +425,7 @@ final class ClipZoomableImageView: NSView {
         guard zoom != before else { return }
         reportZoom()
         updateCursor()
-        needsDisplay = true
+        updateImageLayerFrame()
     }
 
     func resetZoom() {
@@ -366,7 +433,7 @@ final class ClipZoomableImageView: NSView {
         zoom.reset()
         reportZoom()
         endDrag()
-        needsDisplay = true
+        updateImageLayerFrame()
     }
 
     func pointerDidExit() {
@@ -405,5 +472,14 @@ struct ClipZoomableImage: NSViewRepresentable {
         view.onZoomChange = onZoomChange
         view.recordID = recordID
         view.image = image
+    }
+
+    static func dismantleNSView(_ view: ClipZoomableImageView, coordinator: ()) {
+        let needsCursorReset = view.isDragging || view.isZoomed
+        view.endDrag()
+        if needsCursorReset {
+            NSCursor.arrow.set()
+        }
+        view.image = nil
     }
 }

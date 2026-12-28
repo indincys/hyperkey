@@ -47,8 +47,7 @@ enum ClipDragItem {
             case .image:
                 content = [imageProvider(recordID: record.id, store: store)]
             case .files:
-                let urls = store.payloadData(for: record.id)
-                    .flatMap(ClipPayloadCoder.decode)
+                let urls = store.payload(for: record.id)
                     .map(ClipCapture.fileURLs) ?? []
                 content = urls.isEmpty
                     ? [textProvider(fallback)]
@@ -99,17 +98,33 @@ enum ClipDragItem {
     }
 
     /// A link drags as a link *and* as its own text, so it lands correctly in a browser
-    /// tab bar and in a plain editor alike. Read eagerly: a URL entry is a few hundred
-    /// bytes, and `NSURL` cannot be registered without the value.
+    /// tab bar and in a plain editor alike. Uses the stored preview directly whenever it
+    /// is already a complete URL, avoiding synchronous main-thread disk I/O on `.onDrag`.
     private static func urlProvider(
         recordID: UUID, store: ClipStore, fallback: String
     ) -> NSItemProvider {
-        let text = (payload(recordID: recordID, store: store)
-            .flatMap(ClipCapture.plainTextOnly) ?? fallback)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedFallback = fallback.trimmingCharacters(in: .whitespacesAndNewlines)
+        let text: String
+        let parsedURL: URL?
+        if trimmedFallback.count < 380,
+           let url = URL(string: trimmedFallback),
+           url.scheme != nil,
+           url.host != nil {
+            text = trimmedFallback
+            parsedURL = url
+        } else {
+            text = (payload(recordID: recordID, store: store)
+                .flatMap(ClipCapture.plainTextOnly) ?? fallback)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if let url = URL(string: text), url.scheme != nil {
+                parsedURL = url
+            } else {
+                parsedURL = nil
+            }
+        }
         let provider = NSItemProvider()
-        if let url = URL(string: text), url.scheme != nil {
-            provider.registerObject(url as NSURL, visibility: .all)
+        if let parsedURL {
+            provider.registerObject(parsedURL as NSURL, visibility: .all)
         }
         provider.registerObject(text as NSString, visibility: .all)
         return provider
@@ -163,39 +178,28 @@ enum ClipDragItem {
 
     // MARK: - Multi-item bridge
 
-    private final class WeakPrimary {
-        weak var value: NSItemProvider?
-        let providers: [NSItemProvider]
-
-        init(_ value: NSItemProvider, providers: [NSItemProvider]) {
-            self.value = value
-            self.providers = providers
-        }
-    }
-
+    /// Weak-keyed maps so finished drag providers are collected automatically without
+    /// retaining `primary` through its own bundle array.
     private static let bundleLock = NSLock()
-    private static var bundles: [ObjectIdentifier: WeakPrimary] = [:]
-    private static var fileURLsByProvider: [ObjectIdentifier: (WeakPrimary, URL)] = [:]
+    private static let bundles = NSMapTable<NSItemProvider, NSArray>.weakToStrongObjects()
+    private static let fileURLsByProvider = NSMapTable<NSItemProvider, NSURL>.weakToStrongObjects()
 
     private static func remember(
         _ providers: [NSItemProvider], representedBy primary: NSItemProvider
     ) {
+        let siblings = providers.dropFirst().filter { $0 !== primary }
         bundleLock.lock()
-        bundles = bundles.filter { $0.value.value != nil }
-        if bundles.count >= 128, let oldest = bundles.keys.first { bundles.removeValue(forKey: oldest) }
-        bundles[ObjectIdentifier(primary)] = WeakPrimary(primary, providers: providers)
+        if siblings.isEmpty {
+            bundles.removeObject(forKey: primary)
+        } else {
+            bundles.setObject(siblings as NSArray, forKey: primary)
+        }
         bundleLock.unlock()
     }
 
     private static func remember(fileURL: URL, for provider: NSItemProvider) {
         bundleLock.lock()
-        fileURLsByProvider = fileURLsByProvider.filter { $0.value.0.value != nil }
-        if fileURLsByProvider.count >= 512, let oldest = fileURLsByProvider.keys.first {
-            fileURLsByProvider.removeValue(forKey: oldest)
-        }
-        fileURLsByProvider[ObjectIdentifier(provider)] = (
-            WeakPrimary(provider, providers: [provider]), fileURL
-        )
+        fileURLsByProvider.setObject(fileURL as NSURL, forKey: provider)
         bundleLock.unlock()
     }
 
@@ -207,15 +211,18 @@ enum ClipDragItem {
 
     static func providers(representedBy primary: NSItemProvider) -> [NSItemProvider] {
         bundleLock.lock()
-        defer { bundleLock.unlock() }
-        return bundles[ObjectIdentifier(primary)]?.providers ?? [primary]
+        let siblings = (bundles.object(forKey: primary) as? [NSItemProvider]) ?? []
+        bundleLock.unlock()
+        return [primary] + siblings
     }
 
     static func releaseBundle(representedBy primary: NSItemProvider) {
         bundleLock.lock()
-        let providers = bundles.removeValue(forKey: ObjectIdentifier(primary))?.providers ?? []
-        for provider in providers {
-            fileURLsByProvider.removeValue(forKey: ObjectIdentifier(provider))
+        let siblings = (bundles.object(forKey: primary) as? [NSItemProvider]) ?? []
+        bundles.removeObject(forKey: primary)
+        fileURLsByProvider.removeObject(forKey: primary)
+        for provider in siblings {
+            fileURLsByProvider.removeObject(forKey: provider)
         }
         bundleLock.unlock()
     }
@@ -228,13 +235,13 @@ enum ClipDragItem {
         providers(representedBy: primary).enumerated().map { index, provider in
             let writer: NSPasteboardWriting
             bundleLock.lock()
-            let fileURL = fileURLsByProvider[ObjectIdentifier(provider)]?.1
+            let fileURL = fileURLsByProvider.object(forKey: provider)
             bundleLock.unlock()
             if let fileURL {
                 // `NSURL` is AppKit's canonical file drag writer. The parallel
                 // `NSItemProvider` remains the lazy Transferable representation, while
                 // Finder consumes one concrete writer from each dragging item.
-                writer = fileURL as NSURL
+                writer = fileURL
             } else {
                 // Reorder-only rows carry no public content. Their controller already
                 // owns the record id for the in-process move; the marker is all the
@@ -273,7 +280,6 @@ enum ClipDragItem {
     // MARK: - Payload
 
     private static func payload(recordID: UUID, store: ClipStore) -> ClipPayload? {
-        guard let data = store.payloadData(for: recordID) else { return nil }
-        return ClipPayloadCoder.decode(data)
+        store.payload(for: recordID)
     }
 }

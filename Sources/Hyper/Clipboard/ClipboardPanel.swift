@@ -90,6 +90,23 @@ typealias ClipboardPanelSearchExecutor = (
 struct PreviewText {
     var body: String
     var truncated: Bool
+    /// Precomputed once off the main thread when the preview payload is decoded so the
+    /// card's footer never splits a 2,000-character string on every render pass.
+    var lineCount: Int
+
+    init(body: String, truncated: Bool, lineCount: Int? = nil) {
+        self.body = body
+        self.truncated = truncated
+        self.lineCount = lineCount ?? Self.countLines(in: body)
+    }
+
+    private static func countLines(in body: String) -> Int {
+        var count = 1
+        for byte in body.utf8 where byte == 0x0A {
+            count += 1
+        }
+        return count
+    }
 }
 
 /// How much of a text entry a row can show, and whether that is all of it.
@@ -129,6 +146,27 @@ enum ClipRowTextMetrics {
         max(0, panelWidth - rowChromeWidth)
     }
 
+    /// Record-keyed lookup used by rows and the preview controller so the cache keys by
+    /// `(record.id, record.digest, Int(width))` instead of hashing and retaining 400-char
+    /// preview strings in memory.
+    static func lineCount(for record: ClipRecord, text: String, width: CGFloat) -> Int {
+        let bucket = width.isFinite ? Int(width.rounded()) : 0
+        let key = RecordLineCountKey(
+            id: record.id, digest: record.digest, width: bucket
+        )
+        lineCountLock.lock()
+        let known = recordLineCounts[key]
+        lineCountLock.unlock()
+        if let known { return known }
+
+        let count = measuredLineCount(text, width: width)
+        lineCountLock.lock()
+        if recordLineCounts.count >= 1024 { recordLineCounts.removeAll(keepingCapacity: true) }
+        recordLineCounts[key] = count
+        lineCountLock.unlock()
+        return count
+    }
+
     /// How many lines `text` wraps to in a column `width` wide.
     ///
     /// Laid out, not counted from character widths: the framesetter wraps the same way
@@ -136,16 +174,9 @@ enum ClipRowTextMetrics {
     /// approximation of it. The height it reports is exactly the number of line boxes
     /// times one line box — measured at 15.0pt for a whole range of CJK, Latin and
     /// unbroken-word samples — so rounding that quotient is the count, not an estimate.
-    ///
-    /// Remembered, because it is asked far more often than the answer changes. A row asks
-    /// three times in one `body` — for its alignment, its padding and its line limit —
-    /// and a row's body runs whenever the highlight reaches or leaves it, so the pointer
-    /// walking the list was a framesetter built and thrown away six times per row
-    /// crossed. Measured, that was a third of everything the main thread did during a
-    /// hover and all but a sliver of what a row cost to redraw. The answer depends on
-    /// the text and the width and on nothing else.
     static func lineCount(_ text: String, width: CGFloat) -> Int {
-        let key = LineCountKey(text: text, width: width)
+        let bucket = width.isFinite ? Int(width.rounded()) : 0
+        let key = LineCountKey(text: text, width: bucket)
         lineCountLock.lock()
         let known = lineCounts[key]
         lineCountLock.unlock()
@@ -153,23 +184,34 @@ enum ClipRowTextMetrics {
 
         let count = measuredLineCount(text, width: width)
         lineCountLock.lock()
-        // A history is a thousand entries at most and a search is a subset of them, so
-        // this is a ceiling for a panel left open over a day of copying rather than a
-        // working size.
-        if lineCounts.count >= 4096 { lineCounts.removeAll(keepingCapacity: true) }
+        if lineCounts.count >= 256 { lineCounts.removeAll(keepingCapacity: true) }
         lineCounts[key] = count
         lineCountLock.unlock()
         return count
     }
 
+    static func clearCache() {
+        lineCountLock.lock()
+        recordLineCounts.removeAll(keepingCapacity: false)
+        lineCounts.removeAll(keepingCapacity: false)
+        lineCountLock.unlock()
+    }
+
+    private struct RecordLineCountKey: Hashable {
+        let id: UUID
+        let digest: String
+        let width: Int
+    }
+
     private struct LineCountKey: Hashable {
         let text: String
-        let width: CGFloat
+        let width: Int
     }
 
     /// Locked rather than confined: every caller today is on the main thread, but this
     /// is a static and nothing about its signature says so.
     private static let lineCountLock = NSLock()
+    private static var recordLineCounts: [RecordLineCountKey: Int] = [:]
     private static var lineCounts: [LineCountKey: Int] = [:]
 
     private static func measuredLineCount(_ text: String, width: CGFloat) -> Int {
@@ -228,7 +270,9 @@ enum ClipRowTextMetrics {
     static func needsPreview(_ record: ClipRecord, panelWidth: CGFloat) -> Bool {
         switch record.kind {
         case .text, .richText:
-            return needsPreview(record.preview, width: textWidth(inPanelWidth: panelWidth))
+            return lineCount(
+                for: record, text: record.preview, width: textWidth(inPanelWidth: panelWidth)
+            ) > lineLimit
         default:
             return true
         }
@@ -243,6 +287,10 @@ struct ClipPreviewLoad {
     var text: PreviewText?
     /// The RTF bytes, for the entries that are styled and small enough to render.
     var rich: Data?
+    /// Cached styled rendering produced once on the main thread so revisiting a styled
+    /// entry never re-runs `NSAttributedString(rtf:)`.
+    var renderedRich: ClipRichText.Rendered?
+    var didRenderRich = false
 }
 
 /// A failed paste translated into language the panel can act on.
@@ -531,10 +579,27 @@ enum ClipPanelLayout {
         return blocks
     }
 
-    /// Which block a row belongs to. Linear, over a list that is at most a few hundred
-    /// blocks long and only ever asked on a keystroke.
+    /// Which block a row belongs to. Binary search over monotonically ordered blocks.
     static func block(containing index: Int, in blocks: [ClipPanelBlock]) -> ClipPanelBlock? {
-        blocks.first { $0.indices.contains(index) }
+        guard let position = blockIndex(containing: index, in: blocks) else { return nil }
+        return blocks[position]
+    }
+
+    private static func blockIndex(containing index: Int, in blocks: [ClipPanelBlock]) -> Int? {
+        var low = 0
+        var high = blocks.count - 1
+        while low <= high {
+            let mid = low + (high - low) / 2
+            let range = blocks[mid].indices
+            if index < range.lowerBound {
+                high = mid - 1
+            } else if index >= range.upperBound {
+                low = mid + 1
+            } else {
+                return mid
+            }
+        }
+        return nil
     }
 
     /// The whole run of pictures a row is part of, across the blocks it was cut into.
@@ -549,7 +614,7 @@ enum ClipPanelLayout {
     static func gridRun(
         containing index: Int, in blocks: [ClipPanelBlock], headers: [Int: String] = [:]
     ) -> Range<Int>? {
-        guard let position = blocks.firstIndex(where: { $0.indices.contains(index) }),
+        guard let position = blockIndex(containing: index, in: blocks),
               blocks[position].isGrid
         else { return nil }
         var lower = position
@@ -600,6 +665,22 @@ final class PanelClock: ObservableObject {
     func advance(to date: Date) {
         guard date != now else { return }
         now = date
+    }
+}
+
+/// Isolated visibility state for `ClipboardPreviewView`, analogous to `PanelClock`.
+/// Observed only by the preview window so toggling card visibility never invalidates
+/// the main list or consumes `ClipboardPanelModel` publish budgets.
+final class PreviewWindowState: ObservableObject {
+    @Published private(set) var isShowing: Bool
+
+    init(isShowing: Bool = false) {
+        self.isShowing = isShowing
+    }
+
+    func setShowing(_ showing: Bool) {
+        guard isShowing != showing else { return }
+        isShowing = showing
     }
 }
 
@@ -757,9 +838,14 @@ struct SearchPresentation: Equatable {
 /// State for the panel. Recomputes the visible list whenever the query, the filter or
 /// the underlying history changes, and keeps the selection pinned to a sensible row.
 final class ClipboardPanelModel: ObservableObject {
+    /// Suppresses `query.didSet` re-entry during `reset()` so `show()` runs at most one
+    /// synchronous `refresh(resettingSelection:)`.
+    private var suppressQueryDidSet = false
+
     @Published var query = "" {
         didSet {
             guard query != oldValue else { return }
+            guard !suppressQueryDidSet else { return }
             if let activeSmartFilterID,
                smartFilters.first(where: { $0.id == activeSmartFilterID })?.query != query {
                 self.activeSmartFilterID = nil
@@ -784,7 +870,12 @@ final class ClipboardPanelModel: ObservableObject {
             scheduleSearch()
         }
     }
-    @Published var filter: PanelFilter = .all { didSet { refresh(resettingSelection: true) } }
+    @Published var filter: PanelFilter = .all {
+        didSet {
+            guard filter != oldValue else { return }
+            refresh(resettingSelection: true)
+        }
+    }
     /// The visible list, its bands and its arrangement — as one value.
     ///
     /// These three were three `@Published` properties, and that was a crash. They have
@@ -803,30 +894,72 @@ final class ClipboardPanelModel: ObservableObject {
     /// correctness this time but for cost: `apply` wrote seven published properties in a
     /// row, and each of those was a full invalidation of the panel and a re-derivation of
     /// the preview window's frame — seven of each, for one answer to one question.
+    struct LaidOutBlock: Equatable {
+        let block: ClipPanelBlock
+        let id: UUID
+    }
+
     struct PanelList: Equatable {
         var records: [ClipRecord] = []
         /// Row index → the title of the band that row opens.
         var headers: [Int: String] = [:]
         var blocks: [ClipPanelBlock] = []
-        /// Record id → everything that row draws which follows from the record alone.
-        var presentations: [UUID: RowPresentation] = [:]
+        /// Pre-clamped blocks paired with the stable record identity of their first row,
+        /// computed once on publish instead of inside `ResultList.body` on every hover.
+        var laidOut: [LaidOutBlock] = []
+        /// O(1) lookup from record id to its index in `records`.
+        var indexByID: [UUID: Int] = [:]
+        /// Record IDs currently placed inside a contact-sheet `.grid` block.
+        var gridRecordIDs: Set<UUID> = []
         /// What this list is the answer to — see `SearchPresentation`.
         var search = SearchPresentation()
+        /// Non-nil only while VoiceOver is running so a clock tick or VoiceOver toggle
+        /// triggers a list update for spoken ages without disturbing non-VoiceOver lists.
+        var spokenTimeTick: Date?
 
         static let empty = PanelList()
     }
 
     @Published private(set) var list = PanelList.empty
 
+    private struct CachedPresentation {
+        var presentation: RowPresentation
+        var createdAt: Date
+        var spokenTimeTick: Date?
+    }
+
+    /// Lazy, non-published per-record presentation cache so publishing a 1,000-row list
+    /// never eagerly parses URLs, paths, or VoiceOver prefixes for off-screen rows.
+    private var presentationCache: [UUID: CachedPresentation] = [:]
+
     var results: [ClipRecord] { list.records }
     /// How many rows each pill would show under the query in the field — the number the
     /// pill wears. Worked out once per search rather than per pill; see `refresh`.
     var filterCounts: [PanelFilter: Int] { list.search.counts }
-    /// What a row draws that its record alone decides. Empty for a row the list has not
-    /// published yet, which the view derives on the spot rather than drawing nothing.
+    /// What a row draws that its record alone decides, computed lazily on first demand
+    /// and cached by record id + digest.
     func presentation(for record: ClipRecord) -> RowPresentation {
-        if let hit = list.presentations[record.id], hit.digest == record.digest { return hit }
-        return RowPresentation.make(record, now: voiceOverEnabled ? clockTick : nil)
+        let currentTick: Date? = voiceOverEnabled ? clockTick : nil
+        if var cached = presentationCache[record.id],
+           cached.presentation.digest == record.digest {
+            if cached.createdAt != record.createdAt || cached.spokenTimeTick != currentTick {
+                cached.presentation.spokenTime = currentTick.map {
+                    ClipRecord.relativeTime(from: record.createdAt, to: $0)
+                }
+                cached.createdAt = record.createdAt
+                cached.spokenTimeTick = currentTick
+                presentationCache[record.id] = cached
+            }
+            return cached.presentation
+        }
+        let built = RowPresentation.make(record, now: currentTick)
+        if presentationCache.count >= 2048 {
+            presentationCache.removeAll(keepingCapacity: true)
+        }
+        presentationCache[record.id] = CachedPresentation(
+            presentation: built, createdAt: record.createdAt, spokenTimeTick: currentTick
+        )
+        return built
     }
     @Published var selectedIndex = 0
     @Published private(set) var checked: Set<UUID> = [] {
@@ -995,7 +1128,7 @@ final class ClipboardPanelModel: ObservableObject {
     /// Whether the panel is on screen, maintained by the controller. Everything the
     /// model does is in aid of drawing a list, so with nothing drawing it there is
     /// nothing worth recomputing — see the observers in `init`.
-    private var isPanelVisible = false
+    private(set) var isPanelVisible = false
     /// Set when a change arrived with the panel away, and the list it would have
     /// rebuilt is therefore stale. Cleared on the way back in, where `reset()` re-runs
     /// the search from scratch and settles every deferred change at once.
@@ -1169,6 +1302,7 @@ final class ClipboardPanelModel: ObservableObject {
     private struct VisualStateEntry {
         let identity: ClipPreviewIdentity
         let state: ClipVisualState
+        let generation: UInt64
     }
     /// Deliberately *not* published. Thumbnails finish decoding one at a time, on their
     /// own worker's schedule, and a screenful of pictures used to write this twenty-odd
@@ -1185,14 +1319,14 @@ final class ClipboardPanelModel: ObservableObject {
     /// for pixels nobody asked for again. `ClipPreviewIdentity` already tells the two
     /// decodes apart by pixel bucket; this is the matching pair of slots at the model.
     private var paneVisualStates: [UUID: VisualStateEntry] = [:]
-    private var paneVisualTokens: [UUID: ClipPreviewRequestToken] = [:]
+    private var paneVisualTokens: [UUID: (identity: ClipPreviewIdentity, token: ClipPreviewRequestToken)] = [:]
     /// Bumped once per turn in which any thumbnail state changed. This is what the list
     /// observes; `visualState(for:)` is what it then reads.
     @Published private(set) var visualRevision: UInt64 = 0
     private var visualCommitScheduled = false
     private var visibleVisualTokens: [UUID: ClipPreviewRequestToken] = [:]
     private var prefetchedVisualTokens: [UUID: ClipPreviewRequestToken] = [:]
-    private var visibleVisualIDs = Set<UUID>()
+    private(set) var visibleVisualIDs = Set<UUID>()
     private var observers: [NSObjectProtocol] = []
     private var voiceOverObservation: NSKeyValueObservation?
     private let searchExecutor: ClipboardPanelSearchExecutor
@@ -1227,11 +1361,44 @@ final class ClipboardPanelModel: ObservableObject {
         self.searchExecutor = searchExecutor ?? { [weak store = manager.store] query, queued, reply in
             store?.searchAsync(query, queuedIDs: queued, completion: reply)
         }
-        self.visualPreviewCache.setPurgeHandler { [weak self] in
-            self?.visibleVisualTokens.removeAll()
-            self?.prefetchedVisualTokens.removeAll()
-            self?.visualStates.removeAll()
-            self?.scheduleVisualCommit()
+        self.visualPreviewCache.setEvictionHandler { [weak self] retained, generation in
+            guard let self else { return }
+            for (id, token) in Array(self.visibleVisualTokens) where token.generation < generation {
+                self.visibleVisualTokens.removeValue(forKey: id)?.cancel()
+            }
+            for (id, token) in Array(self.prefetchedVisualTokens) where token.generation < generation {
+                self.prefetchedVisualTokens.removeValue(forKey: id)?.cancel()
+            }
+            for (id, entry) in Array(self.paneVisualTokens) where entry.token.generation < generation {
+                self.paneVisualTokens.removeValue(forKey: id)?.token.cancel()
+            }
+
+            func shouldKeep(_ entry: VisualStateEntry) -> Bool {
+                if entry.generation >= generation { return true }
+                guard let retained, retained.contains(entry.identity) else { return false }
+                if case .loading = entry.state { return false }
+                return true
+            }
+
+            let beforeVisual = self.visualStates.count
+            let beforePaneIDs = Set(self.paneVisualStates.keys)
+            self.visualStates = self.visualStates.filter { shouldKeep($0.value) }
+            self.paneVisualStates = self.paneVisualStates.filter { shouldKeep($0.value) }
+            let evictedPaneIDs = beforePaneIDs.subtracting(self.paneVisualStates.keys)
+            let changed = self.visualStates.count != beforeVisual || !evictedPaneIDs.isEmpty
+
+            if self.isPanelVisible {
+                if changed {
+                    self.scheduleVisualCommit()
+                }
+                self.resumeVisualRequestsForVisibleRows()
+                if let record = self.previewRecord,
+                   record.kind == .image, !record.oversized,
+                   self.paneVisualStates[record.id] == nil,
+                   self.previewOpen || evictedPaneIDs.contains(record.id) {
+                    self.paneVisualDidAppear(record, highDetail: false)
+                }
+            }
         }
         syncQueueState()
         // KVO rather than a notification: `NSWorkspace` publishes VoiceOver's state as an
@@ -1301,6 +1468,7 @@ final class ClipboardPanelModel: ObservableObject {
     // MARK: - Dragging and dropping
 
     func beginRowDrag(_ id: UUID) {
+        guard draggingID != id else { return }
         draggingID = id
     }
 
@@ -1321,7 +1489,7 @@ final class ClipboardPanelModel: ObservableObject {
     /// Where the row being dragged currently sits in the list.
     var draggingIndex: Int? {
         guard let draggingID else { return nil }
-        return results.firstIndex { $0.id == draggingID }
+        return list.indexByID[draggingID]
     }
 
     /// What `dropEntered` worked out about the drag now over the list.
@@ -1329,10 +1497,15 @@ final class ClipboardPanelModel: ObservableObject {
         dragIsOwn = own
     }
 
+    /// Invoked immediately when a drop lands during an incoming resign exemption so
+    /// `ClipboardPanelController` can resolve without polling.
+    var onDropCompleted: (() -> Void)?
+
     /// A drop was taken. Only read by the exemption that a resign started — see
     /// `ClipboardPanelController.endDragExemption`.
     func noteDropCompleted() {
         dropCompletedDuringExemption = true
+        onDropCompleted?()
     }
 
     func clearDropCompleted() {
@@ -1415,6 +1588,7 @@ final class ClipboardPanelModel: ObservableObject {
         let timer = Timer(timeInterval: 30, repeats: true) { [weak self] _ in
             self?.tickClock()
         }
+        timer.tolerance = 5.0
         RunLoop.main.add(timer, forMode: .common)
         clockTimer = timer
     }
@@ -1594,7 +1768,7 @@ final class ClipboardPanelModel: ObservableObject {
         store.whenSmartFiltersLoaded { [weak self] in
             guard let self else { return }
             self.waitingForSmartFilterLoad = false
-            self.areSmartFiltersReady = true
+            if !self.areSmartFiltersReady { self.areSmartFiltersReady = true }
             self.reloadSmartFilters()
         }
     }
@@ -1604,11 +1778,11 @@ final class ClipboardPanelModel: ObservableObject {
         // An empty value during sidecar loading is not an empty library. Wait for the
         // store's deterministic completion signal before publishing it to an open panel.
         guard store.areSmartFiltersLoaded else {
-            areSmartFiltersReady = false
+            if areSmartFiltersReady { areSmartFiltersReady = false }
             waitForSmartFiltersLoad()
             return
         }
-        areSmartFiltersReady = true
+        if !areSmartFiltersReady { areSmartFiltersReady = true }
         let latest = store.smartFilters.filters
         if smartFilters != latest { smartFilters = latest }
         if let activeSmartFilterID, !latest.contains(where: { $0.id == activeSmartFilterID }) {
@@ -1909,8 +2083,10 @@ final class ClipboardPanelModel: ObservableObject {
         } else {
             publish(rows, search: search)
         }
-        let survivors = checked.intersection(Set(rows.map(\.id)))
-        if survivors != checked { checked = survivors }
+        if !checked.isEmpty {
+            let survivors = checked.filter { list.indexByID[$0] != nil }
+            if survivors != checked { checked = survivors }
+        }
         if resettingSelection {
             if selectedIndex != 0 { selectedIndex = 0 }
             // A different list entirely; the top of it is not "one row up".
@@ -1937,7 +2113,7 @@ final class ClipboardPanelModel: ObservableObject {
         publish(results, search: list.search)
     }
 
-    /// Works out the bands, the arrangement and every row's derived text for these rows,
+    /// Works out the bands, the arrangement and precomputed indices for these rows,
     /// and publishes all of it together. The single place any of it changes.
     ///
     /// The queue tab keeps pictures as rows rather than folding them into a contact
@@ -1950,40 +2126,44 @@ final class ClipboardPanelModel: ObservableObject {
         next.blocks = ClipPanelLayout.blocks(
             results: rows, headers: next.headers, collapseImages: filter != .queue
         )
-        next.presentations = presentations(for: rows)
+        next.spokenTimeTick = voiceOverEnabled ? clockTick : nil
+
+        var indexByID: [UUID: Int] = [:]
+        indexByID.reserveCapacity(rows.count)
+        for (index, record) in rows.enumerated() {
+            indexByID[record.id] = index
+        }
+        next.indexByID = indexByID
+
+        var laidOut: [LaidOutBlock] = []
+        laidOut.reserveCapacity(next.blocks.count)
+        var gridRecordIDs: Set<UUID> = []
+        for block in next.blocks {
+            guard rows.indices.contains(block.start) else { continue }
+            switch block {
+            case .row(let index):
+                if index < rows.count {
+                    laidOut.append(LaidOutBlock(block: block, id: rows[index].id))
+                }
+            case .grid(let range):
+                let end = min(range.upperBound, rows.count)
+                guard end > range.lowerBound else { continue }
+                let clamped: ClipPanelBlock = end == range.upperBound
+                    ? block : .grid(range.lowerBound..<end)
+                laidOut.append(LaidOutBlock(block: clamped, id: rows[range.lowerBound].id))
+                for index in range.lowerBound..<end {
+                    gridRecordIDs.insert(rows[index].id)
+                }
+            }
+        }
+        next.laidOut = laidOut
+        next.gridRecordIDs = gridRecordIDs
+
         guard next != list else { return }
         list = next
         // The ordinals are a fact about the list as much as about the ticks: a row
         // deleted out from under a batch renumbers everything after it.
         if !checked.isEmpty { rebuildCheckedOrdinals() }
-    }
-
-    /// What each row draws, reusing whatever the last list already worked out.
-    ///
-    /// A rebuild is usually a rebuild for some other reason — a tab, a copy made
-    /// elsewhere, a row deleted — and the rows that survived it have not changed. The
-    /// digest is what says so: an edit rewrites the preview, the kind and the digest
-    /// together, so a matching digest is a value that is still exactly right.
-    private func presentations(for rows: [ClipRecord]) -> [UUID: RowPresentation] {
-        // The one derived value that goes stale by itself. With VoiceOver off it is not
-        // computed at all, and the cache can therefore stand indefinitely.
-        let now = voiceOverEnabled ? clockTick : nil
-        let previous = list.presentations
-        var next = [UUID: RowPresentation](minimumCapacity: rows.count)
-        for record in rows {
-            guard var hit = previous[record.id], hit.digest == record.digest else {
-                next[record.id] = RowPresentation.make(record, now: now)
-                continue
-            }
-            // The age is the only part of a cached presentation that can be wrong, so
-            // with VoiceOver running it is refreshed rather than the whole thing being
-            // rebuilt — otherwise turning VoiceOver on would mean re-parsing every URL
-            // and every path in the list on every publish, which is exactly the cost
-            // this cache exists to avoid, imposed on the people least able to spare it.
-            if let now { hit.spokenTime = ClipRecord.relativeTime(from: record.createdAt, to: now) }
-            next[record.id] = hit
-        }
-        return next
     }
 
     /// Suppressed while a search is on: results come back in relevance order, where a
@@ -2012,7 +2192,14 @@ final class ClipboardPanelModel: ObservableObject {
         pendingSearch = nil
         activeSearch?.cancel()
         activeSearch = nil
-        query = ""
+        searchToken &+= 1
+        if !query.isEmpty {
+            suppressQueryDidSet = true
+            query = ""
+            suppressQueryDidSet = false
+        }
+        if activeSmartFilterID != nil { activeSmartFilterID = nil }
+        setQueryIssue(nil)
         // The tab survives the panel going away, because which kind of thing you are
         // looking for rarely changes between two openings — and reopening onto 全部 every
         // time made the pills something to re-set rather than something to set. The query
@@ -2021,21 +2208,21 @@ final class ClipboardPanelModel: ObservableObject {
         // What it does not survive is having nothing left in it; that is settled below,
         // once the list has been rebuilt and there is an answer to look at.
         syncQueueState()
-        checked = []
+        if !checked.isEmpty { checked = [] }
         clearToast()
-        showingShortcuts = false
-        showingOnboarding = false
-        pasteIssue = nil
+        if showingShortcuts { showingShortcuts = false }
+        if showingOnboarding { showingOnboarding = false }
+        if pasteIssue != nil { pasteIssue = nil }
         endRowDrag()
         dropTargetFinished()
         clearDropCompleted()
-        selectedIndex = 0
+        if selectedIndex != 0 { selectedIndex = 0 }
         openPointer = pointerLocation()
         hoverArmed = false
-        previewIndex = nil
-        previewPinned = false
-        pointerOnList = false
-        pointerInPreview = false
+        if previewIndex != nil { previewIndex = nil }
+        if previewPinned { previewPinned = false }
+        if pointerOnList { pointerOnList = false }
+        if pointerInPreview { pointerInPreview = false }
         cancelPreviewSettle()
         hoveredRowIndex = nil
         // Read fresh on the way in: an appearance may be hours after the last one, and
@@ -2056,16 +2243,17 @@ final class ClipboardPanelModel: ObservableObject {
 
     /// What ↩ will paste into, as the header's badge draws it.
     func setPasteTarget(name: String?, icon: NSImage?) {
-        targetAppName = name
-        targetAppIcon = icon
+        if targetAppName != name { targetAppName = name }
+        if targetAppIcon !== icon { targetAppIcon = icon }
     }
 
     func presentPasteIssue(_ result: ClipboardOperationResult) {
-        pasteIssue = ClipboardPasteIssue.make(from: result)
+        let next = ClipboardPasteIssue.make(from: result)
+        if pasteIssue != next { pasteIssue = next }
     }
 
     func dismissPasteIssue() {
-        pasteIssue = nil
+        if pasteIssue != nil { pasteIssue = nil }
     }
 
     func noteAccessibilityPermissionGranted() {
@@ -2117,6 +2305,19 @@ final class ClipboardPanelModel: ObservableObject {
         activeSearch?.cancel()
         activeSearch = nil
         setSearchLoading(false)
+        // Clear transient pointer/preview/target/selection state immediately so nothing
+        // is retained while hidden and no hidden preview view can observe a stale record.
+        cancelPreviewSettle()
+        hoveredRowIndex = nil
+        if previewIndex != nil { previewIndex = nil }
+        if pointerOnList { pointerOnList = false }
+        if pointerInPreview { pointerInPreview = false }
+        if previewPinned { previewPinned = false }
+        if targetAppName != nil { targetAppName = nil }
+        if targetAppIcon != nil { targetAppIcon = nil }
+        cachedOutcome = nil
+        if !checked.isEmpty { checked = [] }
+        if !checkedOrdinals.isEmpty { checkedOrdinals = [:] }
         // A drag can outlive the list it started in — the panel closes the moment a row is
         // dropped somewhere else — and neither of these may be left set behind it, or the
         // next appearance would open believing a drag were still in progress.
@@ -2133,17 +2334,36 @@ final class ClipboardPanelModel: ObservableObject {
         visibleVisualTokens.removeAll()
         prefetchedVisualTokens.removeAll()
         visualStates.removeAll()
-        // The card's larger bitmaps go with the rest: `paneVisualDidDisappear` cannot run
-        // for a window that was ordered out rather than torn down, so nothing else would
-        // ever drop them.
         paneVisualTokens.removeAll()
         paneVisualStates.removeAll()
-        scheduleVisualCommit()
-        // The panel is gone and the next appearance re-reads everything anyway; holding
-        // eight decoded documents open for a window nobody is looking at is only memory.
+        // Deliberately do NOT call `scheduleVisualCommit()` while hidden: invalidating
+        // hidden SwiftUI views wakes AttributeGraph and can mount animating spinners.
+        // Model-owned references and `ClipPreviewCache` entries are dropped immediately
+        // here; SwiftUI-held bitmaps in the hidden view tree are released on idle
+        // teardown or memory pressure (`panelDidUnload()`).
         clearPreviewCache()
         visualPreviewCache.handlePanelClosed()
         stopClock()
+    }
+
+    /// Called only when the panel `NSWindow` / `NSHostingView` is actually torn down on
+    /// idle timeout or memory pressure while hidden. Unlike `panelDidHide()`, tearing
+    /// down the hosting view ensures SwiftUI will re-run `onAppear` for every row and
+    /// contact sheet on the next open.
+    func panelDidUnload() {
+        panelDidHide()
+        if list != .empty { list = .empty }
+        sheetRegistry.removeAll(keepingCapacity: false)
+        visibleVisualIDs.removeAll(keepingCapacity: false)
+        visualStates.removeAll(keepingCapacity: false)
+        paneVisualStates.removeAll(keepingCapacity: false)
+        visibleVisualTokens.removeAll(keepingCapacity: false)
+        prefetchedVisualTokens.removeAll(keepingCapacity: false)
+        paneVisualTokens.removeAll(keepingCapacity: false)
+        presentationCache.removeAll(keepingCapacity: false)
+        clearPreviewCache()
+        cachedOutcome = nil
+        ClipRowTextMetrics.clearCache()
     }
 
     // MARK: - Appearance
@@ -2208,7 +2428,7 @@ final class ClipboardPanelModel: ObservableObject {
     func clearToast() {
         toastWork?.cancel()
         toastWork = nil
-        toast = nil
+        if toast != nil { toast = nil }
     }
 
     // MARK: - Selection
@@ -2373,13 +2593,13 @@ final class ClipboardPanelModel: ObservableObject {
     /// `→`: hold the preview open on the selected row.
     func pinPreview() {
         guard !results.isEmpty else { return }
-        previewPinned = true
-        previewIndex = selectedIndex
+        if !previewPinned { previewPinned = true }
+        if previewIndex != selectedIndex { previewIndex = selectedIndex }
     }
 
     /// `←`: let it go. The pointer may still be keeping it up, which is intentional.
     func unpinPreview() {
-        previewPinned = false
+        if previewPinned { previewPinned = false }
     }
 
     /// The pointer came to rest on a row. Opens the preview on it, and takes the
@@ -2490,7 +2710,7 @@ final class ClipboardPanelModel: ObservableObject {
     }
 
     func clearChecked() {
-        checked.removeAll()
+        if !checked.isEmpty { checked.removeAll() }
     }
 
     /// Whether every visible row is ticked — which is also what makes ⌘A a toggle rather
@@ -2524,59 +2744,101 @@ final class ClipboardPanelModel: ObservableObject {
         return entry.state
     }
 
-    /// Decode ceiling for the picture in the preview card.
-    ///
-    /// Larger than a row's 720px: the card is `ClipboardPanelController.previewWidth`
-    /// points wide, which is 920 device pixels on a Retina display, and a preview that is
-    /// upscaled from a row thumbnail is exactly the blur the card exists to avoid. It is
-    /// kept separate rather than raised for everyone because the same decoded bitmap
-    /// cached for twenty-four grid cells at twice the pixels is memory the grid can feel
-    /// and the single card never does.
-    private static let panePixelSize = 1024
+    /// Decode ceiling for a contact-sheet grid cell (up to ~145pt wide = 290px @2x).
+    private static let gridPixelSize = 320
+    /// Decode ceiling for a single-row image thumbnail (`maxWidth: 216pt` = 432px @2x).
+    private static let rowPixelSize = 432
+    /// Decode ceiling for the preview card at fit: reuses the 720px sidecar directly with
+    /// zero full-payload disk read.
+    private static let panePreviewPixelSize = ClipPreviewRequest.defaultMaxPixelSize
+    /// Decode ceiling for the preview card once zoomed past `detailZoom`: decodes from
+    /// the original payload for crisp zoomed inspection.
+    private static let paneDetailPixelSize = 1024
 
-    /// What the preview card's picture is, in its own larger pixel bucket.
+    /// What the preview card's picture is, in its own larger pixel bucket (720px sidecar
+    /// at fit, upgrading cleanly to 1024px original payload on zoom).
     func paneVisualState(for record: ClipRecord) -> ClipVisualState {
-        let request = visualRequest(for: record, maxPixelSize: Self.panePixelSize)
-        guard let entry = paneVisualStates[record.id], entry.identity == request.identity
+        guard let entry = paneVisualStates[record.id],
+              entry.identity.id == record.id,
+              entry.identity.digest == record.digest,
+              entry.identity.kind == record.kind,
+              entry.identity.hasThumbnail == record.hasThumbnail
         else { return .idle }
         return entry.state
     }
 
-    /// Issues the preview card's larger decode for a record the card is about to show.
+    /// Issues the preview card's decode for a record the card is showing.
     ///
-    /// Called on the same task that loads the card's text, so the pane asks for its pixels
-    /// at the one moment it is committed to showing them.
-    func paneVisualDidAppear(_ record: ClipRecord) {
-        guard record.kind == .image, !record.oversized else { return }
-        let request = visualRequest(for: record, maxPixelSize: Self.panePixelSize)
-        if paneVisualTokens[record.id] != nil,
-           paneVisualStates[record.id]?.identity == request.identity { return }
-        paneVisualTokens.removeValue(forKey: record.id)?.cancel()
-        if paneVisualStates[record.id]?.identity != request.identity {
-            paneVisualStates[record.id] = VisualStateEntry(identity: request.identity, state: .loading)
-            scheduleVisualCommit()
+    /// At fit (`highDetail == false`) this upgrades a 320px/432px row thumbnail to the
+    /// 720px sidecar without reading the full payload; on zoom (`highDetail == true`) it
+    /// upgrades seamlessly to 1024px from the original payload without flashing back to
+    /// `.loading`.
+    func paneVisualDidAppear(_ record: ClipRecord, highDetail: Bool = true) {
+        guard isPanelVisible, record.kind == .image, !record.oversized else { return }
+        let targetPixels = highDetail ? Self.paneDetailPixelSize : Self.panePreviewPixelSize
+        let request = visualRequest(for: record, maxPixelSize: targetPixels)
+        if let existing = paneVisualStates[record.id],
+           existing.identity.id == record.id,
+           existing.identity.digest == record.digest,
+           existing.identity.hasThumbnail == record.hasThumbnail,
+           existing.identity.maxPixelSize >= targetPixels {
+            if case .ready = existing.state { return }
         }
-        paneVisualTokens[record.id] = visualPreviewCache.request(request) { [weak self] result in
-            guard let self,
-                  self.paneVisualStates[record.id]?.identity == request.identity
+        if let inFlight = paneVisualTokens[record.id],
+           inFlight.identity == request.identity { return }
+        paneVisualTokens.removeValue(forKey: record.id)?.token.cancel()
+
+        let hasReadyLowerTier: Bool
+        if let existing = paneVisualStates[record.id],
+           existing.identity.id == record.id,
+           existing.identity.digest == record.digest,
+           case .ready = existing.state {
+            hasReadyLowerTier = true
+        } else {
+            hasReadyLowerTier = false
+        }
+        weak var createdToken: ClipPreviewRequestToken?
+        let token = visualPreviewCache.request(request) { [weak self] result in
+            guard let self else { return }
+            guard let active = self.paneVisualTokens[record.id],
+                  active.identity == request.identity,
+                  createdToken == nil || active.token === createdToken
             else { return }
+            let generation = active.token.generation
+            self.paneVisualTokens.removeValue(forKey: record.id)
             let state: ClipVisualState
             switch result {
-            case .ready(let asset): state = .ready(asset)
-            case .unavailable(let failure): state = .unavailable(failure)
+            case .ready(let asset):
+                state = .ready(asset)
+            case .unavailable(let failure):
+                // Never downgrade an already-ready 720px preview if a 1024px upgrade fails.
+                if let current = self.paneVisualStates[record.id],
+                   current.identity.digest == record.digest,
+                   case .ready = current.state {
+                    return
+                }
+                state = .unavailable(failure)
             }
             self.paneVisualStates[record.id] = VisualStateEntry(
-                identity: request.identity, state: state
+                identity: request.identity, state: state, generation: generation
             )
             self.scheduleVisualCommit()
+        }
+        createdToken = token
+        paneVisualTokens[record.id] = (request.identity, token)
+        if !hasReadyLowerTier {
+            paneVisualStates[record.id] = VisualStateEntry(
+                identity: request.identity, state: .loading, generation: token.generation
+            )
+            scheduleVisualCommit()
         }
     }
 
     /// The card moved off this record. Its larger bitmap and any decode in flight go with
     /// it — a sweep down the list must not leave one per row crossed behind it.
     func paneVisualDidDisappear(_ record: ClipRecord) {
-        paneVisualTokens.removeValue(forKey: record.id)?.cancel()
-        if paneVisualStates.removeValue(forKey: record.id) != nil {
+        paneVisualTokens.removeValue(forKey: record.id)?.token.cancel()
+        if paneVisualStates.removeValue(forKey: record.id) != nil, isPanelVisible {
             scheduleVisualCommit()
         }
     }
@@ -2588,25 +2850,26 @@ final class ClipboardPanelModel: ObservableObject {
     /// costs one invalidation and a batch spread over two turns costs two. Nothing is
     /// delayed by it — the states themselves are already written when this is called.
     private func scheduleVisualCommit() {
-        guard !visualCommitScheduled else { return }
+        guard isPanelVisible, !visualCommitScheduled else { return }
         visualCommitScheduled = true
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.visualCommitScheduled = false
+            guard self.isPanelVisible else { return }
             self.visualRevision &+= 1
         }
     }
 
     func visualDidAppear(_ record: ClipRecord) {
         guard record.kind == .image || record.kind == .files else { return }
-        visibleVisualIDs.insert(record.id)
+        let becameVisible = visibleVisualIDs.insert(record.id).inserted
         // Prewarming lays the panel out while it is off screen, and laying a row out runs
         // its `onAppear`. Decoding thumbnails for a window nobody is looking at is disk
         // I/O and image decode spent on nothing — and the list it would be decoding is
         // the *stale* one, since `panelWillShow` has not run. The appearance is recorded
         // and the request is issued there instead.
         guard isPanelVisible else { return }
-        beginVisualRequest(record, prefetch: false)
+        beginVisualRequest(record, prefetch: false, newlyVisible: becameVisible)
     }
 
     /// Issues the requests that `visualDidAppear` withheld while the panel was away.
@@ -2616,7 +2879,9 @@ final class ClipboardPanelModel: ObservableObject {
     /// without this a prewarmed panel would open with permanently empty thumbnails.
     private func resumeVisualRequestsForVisibleRows() {
         guard isPanelVisible, !visibleVisualIDs.isEmpty else { return }
-        for record in results where visibleVisualIDs.contains(record.id) {
+        for id in visibleVisualIDs {
+            guard let index = list.indexByID[id], results.indices.contains(index) else { continue }
+            let record = results[index]
             guard record.kind == .image || record.kind == .files else { continue }
             beginVisualRequest(record, prefetch: false)
         }
@@ -2625,14 +2890,24 @@ final class ClipboardPanelModel: ObservableObject {
     func visualDidDisappear(_ record: ClipRecord) {
         visibleVisualIDs.remove(record.id)
         visibleVisualTokens.removeValue(forKey: record.id)?.cancel()
-        if prefetchedVisualTokens[record.id] == nil,
-           visualStates.removeValue(forKey: record.id) != nil {
-            scheduleVisualCommit()
+        if prefetchedVisualTokens[record.id] == nil {
+            visualStates.removeValue(forKey: record.id)
         }
     }
 
     private func visualRequest(for record: ClipRecord) -> ClipPreviewRequest {
-        ClipPreviewRequest(record: record, generation: manager?.store.generation ?? 0)
+        let maxPixelSize: Int?
+        if record.kind == .image {
+            maxPixelSize = list.gridRecordIDs.contains(record.id)
+                ? Self.gridPixelSize
+                : Self.rowPixelSize
+        } else {
+            maxPixelSize = nil
+        }
+        return ClipPreviewRequest(
+            record: record, generation: manager?.store.generation ?? 0,
+            maxPixelSize: maxPixelSize
+        )
     }
 
     private func visualRequest(
@@ -2644,24 +2919,57 @@ final class ClipboardPanelModel: ObservableObject {
         )
     }
 
-    private func beginVisualRequest(_ record: ClipRecord, prefetch: Bool) {
+    private func beginVisualRequest(
+        _ record: ClipRecord, prefetch: Bool, newlyVisible: Bool = false
+    ) {
         let request = visualRequest(for: record)
-        let existing = prefetch
-            ? prefetchedVisualTokens[record.id] : visibleVisualTokens[record.id]
-        if existing != nil,
-           visualStates[record.id]?.identity == request.identity { return }
+        if let entry = visualStates[record.id], entry.identity == request.identity {
+            switch entry.state {
+            case .ready, .unavailable:
+                if !prefetch && newlyVisible {
+                    scheduleVisualCommit()
+                }
+                return
+            case .idle, .loading:
+                break
+            }
+            if prefetch {
+                if prefetchedVisualTokens[record.id] != nil || visibleVisualTokens[record.id] != nil {
+                    return
+                }
+            } else {
+                if visibleVisualTokens[record.id] != nil { return }
+                // Transfer ownership of an already in-flight prefetch token to the visible
+                // map so we avoid issuing a duplicate request and prevent prefetch window
+                // trimming from cancelling a still-visible row.
+                if let inFlight = prefetchedVisualTokens.removeValue(forKey: record.id) {
+                    visibleVisualTokens[record.id] = inFlight
+                    if newlyVisible {
+                        scheduleVisualCommit()
+                    }
+                    return
+                }
+            }
+        }
         if prefetch {
             prefetchedVisualTokens.removeValue(forKey: record.id)?.cancel()
         } else {
             visibleVisualTokens.removeValue(forKey: record.id)?.cancel()
         }
-        if visualStates[record.id]?.identity != request.identity {
-            visualStates[record.id] = VisualStateEntry(identity: request.identity, state: .loading)
-            scheduleVisualCommit()
-        }
+        weak var createdToken: ClipPreviewRequestToken?
         let token = visualPreviewCache.request(request) { [weak self] result in
-            guard let self,
-                  self.visualRequestForVisibleRecord(id: record.id)?.identity == request.identity
+            guard let self else { return }
+            let generation = createdToken?.generation
+                ?? self.visualPreviewCache.currentEvictionGeneration
+            if let createdToken {
+                if self.visibleVisualTokens[record.id] === createdToken {
+                    self.visibleVisualTokens.removeValue(forKey: record.id)
+                }
+                if self.prefetchedVisualTokens[record.id] === createdToken {
+                    self.prefetchedVisualTokens.removeValue(forKey: record.id)
+                }
+            }
+            guard self.visualRequestForVisibleRecord(id: record.id)?.identity == request.identity
             else { return }
             let state: ClipVisualState
             switch result {
@@ -2669,20 +2977,29 @@ final class ClipboardPanelModel: ObservableObject {
             case .unavailable(let failure): state = .unavailable(failure)
             }
             self.visualStates[record.id] = VisualStateEntry(
-                identity: request.identity, state: state
+                identity: request.identity, state: state, generation: generation
             )
-            self.scheduleVisualCommit()
+            if self.visibleVisualIDs.contains(record.id) {
+                self.scheduleVisualCommit()
+            }
         }
+        createdToken = token
         if prefetch {
             prefetchedVisualTokens[record.id] = token
         } else {
             visibleVisualTokens[record.id] = token
         }
+        visualStates[record.id] = VisualStateEntry(
+            identity: request.identity, state: .loading, generation: token.generation
+        )
+        if visibleVisualIDs.contains(record.id) {
+            scheduleVisualCommit()
+        }
     }
 
     private func visualRequestForVisibleRecord(id: UUID) -> ClipPreviewRequest? {
-        guard let record = results.first(where: { $0.id == id }) else { return nil }
-        return visualRequest(for: record)
+        guard let index = list.indexByID[id], results.indices.contains(index) else { return nil }
+        return visualRequest(for: results[index])
     }
 
     private func updateVisualPrefetch(around index: Int) {
@@ -2695,9 +3012,10 @@ final class ClipboardPanelModel: ObservableObject {
         let desiredIDs = Set(desiredRecords.map(\.id))
         for id in Array(prefetchedVisualTokens.keys) where !desiredIDs.contains(id) {
             prefetchedVisualTokens.removeValue(forKey: id)?.cancel()
-            if !visibleVisualIDs.contains(id), visualStates.removeValue(forKey: id) != nil {
-                scheduleVisualCommit()
-            }
+        }
+        for id in Array(visualStates.keys)
+        where !desiredIDs.contains(id) && !visibleVisualIDs.contains(id) {
+            visualStates.removeValue(forKey: id)
         }
         for record in desiredRecords { beginVisualRequest(record, prefetch: true) }
     }
@@ -2808,15 +3126,20 @@ final class ClipboardPanelModel: ObservableObject {
         // Only the store's narrow, explicitly thread-safe read capability crosses over;
         // none of its mutable index state is touched away from the main thread.
         let store = ClipPreviewStoreAccess(store: manager.store)
-        let read = previewPayloadReader ?? { store.payloadData(for: $0) }
+        let customReader = previewPayloadReader
         let id = record.id
         let fallback = record.preview
         let cap = Self.richTextByteCap
 
         let load: ClipPreviewLoad = await withCheckedContinuation { continuation in
             Self.previewQueue.async {
-                guard let data = read(id),
-                      let payload = ClipPayloadCoder.decode(data) else {
+                let payload: ClipPayload?
+                if let customReader {
+                    payload = customReader(id).flatMap(ClipPayloadCoder.decode)
+                } else {
+                    payload = store.payload(for: id)
+                }
+                guard let payload else {
                     continuation.resume(returning: ClipPreviewLoad(text: nil, rich: nil))
                     return
                 }
@@ -2847,6 +3170,27 @@ final class ClipboardPanelModel: ObservableObject {
         return load
     }
 
+    /// Parses RTF at most once per cached entry on the main thread and stores the
+    /// rendered `AttributedString` back in `previewCache` (dropping the raw RTF bytes).
+    func renderedRichText(
+        for record: ClipRecord, from load: ClipPreviewLoad
+    ) -> ClipRichText.Rendered? {
+        if load.didRenderRich { return load.renderedRich }
+        let key = PreviewCacheKey(id: record.id, digest: record.digest)
+        if let cached = cachedPreview(key), cached.didRenderRich {
+            return cached.renderedRich
+        }
+        guard let data = load.rich else { return nil }
+        let rendered = ClipRichText.render(data)
+        if var updated = previewCache[key] {
+            updated.renderedRich = rendered
+            updated.didRenderRich = true
+            updated.rich = nil
+            previewCache[key] = updated
+        }
+        return rendered
+    }
+
     /// Hands an image entry to 预览.app.
     ///
     /// The payload is a plist on disk, not a file any other application can open, so the
@@ -2861,9 +3205,7 @@ final class ClipboardPanelModel: ObservableObject {
         let stem = "hyper-preview-\(UUID().uuidString)"
 
         Self.previewQueue.async {
-            guard let data = store.payloadData(for: id),
-                  let payload = ClipPayloadCoder.decode(data)
-            else { return }
+            guard let payload = store.payload(for: id) else { return }
             // The stored bytes, written out under the extension they actually are —
             // never re-encoded. Re-drawing through `NSImage` would mean AppKit drawing
             // off the main thread for no gain, and would hand 预览 a *copy* of the
@@ -3181,6 +3523,7 @@ private final class PanelBackdrop: NSView {
     /// The face last applied, kept so the film can be redrawn when the window gains or
     /// loses the keyboard without anyone having to hand the palette over again.
     private var theme: ClipPanelTheme
+    private var isBackdropVisible = true
     private var keyObservers: [NSObjectProtocol] = []
 
     override func viewDidMoveToWindow() {
@@ -3188,20 +3531,45 @@ private final class PanelBackdrop: NSView {
         for observer in keyObservers { NotificationCenter.default.removeObserver(observer) }
         keyObservers.removeAll()
         guard let window else { return }
-        // Only the glass has an inactive face to compensate for — the older material is
-        // pinned to its active state — but the observation is cheap and the same for
-        // both, and `apply` is what decides whether it means anything.
+        // Only Liquid Glass (macOS 26+) has an inactive face that needs the tint film
+        // adjusted when key state changes. On earlier macOS, skip installing observers
+        // altogether.
+        guard glass != nil else { return }
         for name in [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification] {
             keyObservers.append(
                 NotificationCenter.default.addObserver(
                     forName: name, object: window, queue: .main
                 ) { [weak self] _ in
-                    guard let self else { return }
-                    self.apply(self.theme)
+                    self?.updateGlassInactiveFilm()
                 }
             )
         }
-        apply(theme)
+        updateGlassInactiveFilm()
+    }
+
+    func setVisible(_ visible: Bool) {
+        guard isBackdropVisible != visible else { return }
+        isBackdropVisible = visible
+        updateVisualEffectState()
+    }
+
+    private func updateGlassInactiveFilm() {
+        guard glass != nil else { return }
+        let film: Color
+        if theme.opaque {
+            film = theme.panelTint
+        } else if window?.isKeyWindow == true {
+            film = .clear
+        } else {
+            // See `ClipPanelTheme.inactiveFilm`.
+            film = theme.inactiveFilm
+        }
+        tint.layer?.backgroundColor = NSColor(film).cgColor
+    }
+
+    private func updateVisualEffectState() {
+        guard let effect else { return }
+        effect.state = (theme.opaque || !isBackdropVisible) ? .inactive : .active
     }
 
     func apply(_ theme: ClipPanelTheme) {
@@ -3210,16 +3578,7 @@ private final class PanelBackdrop: NSView {
             // Nothing to tint once the sheet is opaque: the layer below is the whole of
             // its colour, and a tinted glass under it is work for nobody to see.
             glass.tintColor = theme.opaque ? nil : NSColor(theme.glassTint)
-            let film: Color
-            if theme.opaque {
-                film = theme.panelTint
-            } else if window?.isKeyWindow == true {
-                film = .clear
-            } else {
-                // See `ClipPanelTheme.inactiveFilm`.
-                film = theme.inactiveFilm
-            }
-            tint.layer?.backgroundColor = NSColor(film).cgColor
+            updateGlassInactiveFilm()
             // The glass draws its own rim, and a hairline around it is a second edge a
             // point inside the first. Only the two settings that ask for an edge to be
             // *seen* put one back.
@@ -3228,11 +3587,7 @@ private final class PanelBackdrop: NSView {
             clip.layer?.borderColor = NSColor(theme.panelBorder).cgColor
         } else if let effect {
             effect.material = theme.material
-            // An opaque tint is painted over the blur, so the blur is being computed by
-            // the window server for something nobody can see — on every frame of every
-            // scroll behind the panel. "Reduce transparency" asks for it not to be there;
-            // an inactive effect view is how AppKit is told to stop drawing it.
-            effect.state = theme.opaque ? .inactive : .active
+            updateVisualEffectState()
             tint.layer?.backgroundColor = NSColor(theme.panelTint).cgColor
             clip.layer?.borderWidth = theme.borderWidth
             clip.layer?.borderColor = NSColor(theme.panelBorder).cgColor
@@ -3271,6 +3626,10 @@ final class ClipboardPanelController {
 
     private var panel: ClipboardPanel?
     private var previewPanel: ClipboardPreviewPanel?
+    private let previewWindowState = PreviewWindowState(isShowing: false)
+    private var panelIdleTeardownWorkItem: DispatchWorkItem?
+    private var memoryPressureSource: DispatchSourceMemoryPressure?
+    private static let idleTeardownDelay: TimeInterval = 25
     /// Which side of the list the preview card goes on and how wide it may be, or nil
     /// when the screen has no room for it. Its height and its vertical placement follow
     /// the row being previewed — see `syncPreview`.
@@ -3304,6 +3663,10 @@ final class ClipboardPanelController {
     private var cancellables: Set<AnyCancellable> = []
     private var keyMonitor: Any?
     private var mouseMonitor: Any?
+    private var dragReleaseMonitor: Any?
+    private var dragReleasePollWork: DispatchWorkItem?
+    private var incomingDropTimeoutWork: DispatchWorkItem?
+    private var awaitingIncomingDrop = false
     private var resignObserver: NSObjectProtocol?
 
     /// How long the panel takes to arrive and to leave, and why it left. Timings and
@@ -3406,6 +3769,32 @@ final class ClipboardPanelController {
         model.previewContentMeasured = { [weak self] record, height in
             self?.previewContentMeasured(record, height: height)
         }
+        model.onDropCompleted = { [weak self] in
+            self?.handleIncomingDropCompleted()
+        }
+
+        let pressure = DispatchSource.makeMemoryPressureSource(
+            eventMask: [.warning, .critical], queue: .main
+        )
+        pressure.setEventHandler { [weak self] in
+            guard let self, !self.isOpen, self.closingPasteToken == nil else { return }
+            self.tearDownMainPanel()
+        }
+        pressure.resume()
+        memoryPressureSource = pressure
+    }
+
+    deinit {
+        panelIdleTeardownWorkItem?.cancel()
+        memoryPressureSource?.cancel()
+        accessibilityPollTimer?.invalidate()
+        keyRestoreWork?.cancel()
+        previewHideWork?.cancel()
+        dragReleasePollWork?.cancel()
+        incomingDropTimeoutWork?.cancel()
+        removeKeyMonitor()
+        removeDragReleaseMonitor()
+        if let resignObserver { NotificationCenter.default.removeObserver(resignObserver) }
     }
 
     var isVisible: Bool { panel?.isVisible ?? false }
@@ -3444,6 +3833,7 @@ final class ClipboardPanelController {
     /// Idempotent: called twice, the second call finds the window already built and does
     /// nothing. Safe after the panel has been shown for the same reason.
     func prewarm() {
+        cancelIdleTeardown()
         guard panel == nil else { return }
         let panel = existingPanel()
         panel.setFrame(NSRect(origin: .zero, size: windowSize), display: false)
@@ -3469,6 +3859,7 @@ final class ClipboardPanelController {
         }
         guard closingPasteToken == nil else { return }
         let began = CFAbsoluteTimeGetCurrent()
+        cancelIdleTeardown()
 
         previousApp = app ?? NSWorkspace.shared.frontmostApplication
         isOpen = true
@@ -3479,12 +3870,16 @@ final class ClipboardPanelController {
         resolveAppearance()
 
         let panel = existingPanel()
+        for backdrop in backdrops { backdrop.setVisible(true) }
         panel.appearance = theme.nsAppearance
-        model.reduceMotion = motionReduced
+        if model.reduceMotion != motionReduced { model.reduceMotion = motionReduced }
         // Read fresh on every appearance rather than observed: the panel opens often and
         // lives briefly, so the moment it comes up is late enough for any setting changed
         // while it was away.
-        model.returnPastes = manager.settings.returnActionMode == .paste
+        let shouldPasteOnReturn = manager.settings.returnActionMode == .paste
+        if model.returnPastes != shouldPasteOnReturn {
+            model.returnPastes = shouldPasteOnReturn
+        }
         model.panelWillShow()
         // After `panelWillShow`, which resets everything the last appearance left behind.
         publishPasteTarget()
@@ -3527,7 +3922,10 @@ final class ClipboardPanelController {
             model.setPasteTarget(name: nil, icon: nil)
             return
         }
-        model.setPasteTarget(name: name, icon: app.icon)
+        let icon = AppIconCache.shared.appIcon(
+            bundleID: app.bundleIdentifier, resolvedURL: app.bundleURL
+        ) ?? app.icon.map { AppIconCache.shared.rasterized($0) }
+        model.setPasteTarget(name: name, icon: icon)
     }
 
     /// The barely-there swell under the fade: 0.98 to 1.
@@ -3578,7 +3976,13 @@ final class ClipboardPanelController {
         keyRestoreWork = nil
         suppressResignHide = false
         dragInFlight = false
+        awaitingIncomingDrop = false
         exemptionIsIncoming = false
+        dragReleasePollWork?.cancel()
+        dragReleasePollWork = nil
+        incomingDropTimeoutWork?.cancel()
+        incomingDropTimeoutWork = nil
+        removeDragReleaseMonitor()
         clickModifiers = []
         removeKeyMonitor()
         // Before the window goes: ordering it out is what makes it resign, and the
@@ -3596,8 +4000,14 @@ final class ClipboardPanelController {
         // panel being gone.
         orderOutPanels()
         let offScreen = (CFAbsoluteTimeGetCurrent() - began) * 1000
+        // Tear down the preview window immediately on hide: it only opens ≥90ms after
+        // hover settle or on `→`, so reclaiming its glass/CA surfaces and preview tree
+        // right away is imperceptible on reopen.
+        tearDownPreviewPanel()
+        previousApp = nil
         panel?.acceptsKey = true
         model.panelDidHide()
+        scheduleIdleTeardown()
         if wasOpen {
             didHide?()
             log.info("panel hidden, off screen after \(offScreen, format: .fixed(precision: 1))ms")
@@ -3612,12 +4022,70 @@ final class ClipboardPanelController {
     /// — longer, measured, than ordering out one that is — and the card is usually not
     /// up, so that was most of what closing the panel cost.
     private func orderOutPanels() {
+        previewWindowState.setShowing(false)
+        for backdrop in backdrops { backdrop.setVisible(false) }
         if let previewPanel, previewPanel.isVisible { previewPanel.orderOut(nil) }
         guard let panel, panel.isVisible else { return }
         panel.orderOut(nil)
         // A hide that lands inside the opening fade would otherwise leave the window
         // part-way there for whoever puts it back without going through `show()`.
         panel.alphaValue = 1
+    }
+
+    private func tearDownPreviewPanel() {
+        previewHideWork?.cancel()
+        previewHideWork = nil
+        previewWindowState.setShowing(false)
+        anchoredPreviewIndex = nil
+        previewAnchorY = nil
+        guard let preview = previewPanel else { return }
+        if preview.isVisible { preview.orderOut(nil) }
+        if let backdrop = preview.contentView as? PanelBackdrop {
+            backdrops.removeAll { $0 === backdrop }
+        }
+        preview.contentView = nil
+        preview.close()
+        self.previewPanel = nil
+    }
+
+    private func scheduleIdleTeardown() {
+        panelIdleTeardownWorkItem?.cancel()
+        guard panel != nil else {
+            panelIdleTeardownWorkItem = nil
+            return
+        }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.panelIdleTeardownWorkItem = nil
+            guard !self.isOpen, self.closingPasteToken == nil else { return }
+            self.tearDownMainPanel()
+        }
+        panelIdleTeardownWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.idleTeardownDelay, execute: work)
+    }
+
+    private func cancelIdleTeardown() {
+        panelIdleTeardownWorkItem?.cancel()
+        panelIdleTeardownWorkItem = nil
+    }
+
+    private func tearDownMainPanel() {
+        cancelIdleTeardown()
+        tearDownPreviewPanel()
+        hiddenLineBreaks.removeAll(keepingCapacity: false)
+        lineBreakProbes.removeAll(keepingCapacity: false)
+        measuredPreviewBodies.removeAll(keepingCapacity: false)
+        previousApp = nil
+        model.panelDidUnload()
+        guard let panel else {
+            backdrops.removeAll()
+            return
+        }
+        if panel.isVisible { panel.orderOut(nil) }
+        panel.contentView = nil
+        panel.close()
+        self.panel = nil
+        backdrops.removeAll()
     }
 
     /// Reads the config and the system, hands the result to the model, and repaints
@@ -3660,7 +4128,7 @@ final class ClipboardPanelController {
             contentRect: NSRect(origin: .zero, size: windowSize),
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
-            defer: false
+            defer: true
         )
         decorate(panel)
         // Dragging the list would leave the preview behind, and a launcher that is
@@ -3678,13 +4146,15 @@ final class ClipboardPanelController {
             contentRect: NSRect(origin: .zero, size: windowSize),
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
-            defer: false
+            defer: true
         )
         decorate(panel)
         // Left interactive on purpose: a long entry's preview scrolls, and its text is
         // selectable. Clicking it cannot dismiss the list, because this panel never
         // becomes key and so the list never resigns.
-        panel.contentView = chrome(ClipboardPreviewView(model: model))
+        panel.contentView = chrome(
+            ClipboardPreviewView(model: model, windowState: previewWindowState)
+        )
         previewPanel = panel
         return panel
     }
@@ -3695,6 +4165,7 @@ final class ClipboardPanelController {
         panel.backgroundColor = .clear
         panel.hasShadow = true
         panel.hidesOnDeactivate = false
+        panel.isReleasedWhenClosed = false
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
     }
 
@@ -3711,6 +4182,7 @@ final class ClipboardPanelController {
         let backdrop = PanelBackdrop(
             content: hosting, cornerRadius: Self.cornerRadius, theme: theme
         )
+        backdrop.setVisible(isOpen)
         backdrops.append(backdrop)
         return backdrop
     }
@@ -3769,7 +4241,7 @@ final class ClipboardPanelController {
             width: min(wanted.width, visible.width - 40),
             height: min(wanted.height, visible.height - 40)
         )
-        model.panelWidth = size.width
+        if model.panelWidth != size.width { model.panelWidth = size.width }
         let origin = origin(for: size, in: visible)
         let x = origin.x
         panel.setFrame(NSRect(origin: origin, size: size), display: false)
@@ -3799,7 +4271,8 @@ final class ClipboardPanelController {
         previewBounds = visible
         // So the shortcut sheet can stop offering a key that has nowhere to put its
         // window.
-        model.previewAvailable = previewColumn != nil
+        let hasPreview = previewColumn != nil
+        if model.previewAvailable != hasPreview { model.previewAvailable = hasPreview }
     }
 
     /// What the card's footer costs it: the hairline, and one line of metadata with its
@@ -3981,7 +4454,10 @@ final class ClipboardPanelController {
         let demand = previewDemand()
 
         guard demand == .wanted else {
-            guard previewPanel?.isVisible == true else { return }
+            guard previewPanel?.isVisible == true else {
+                previewWindowState.setShowing(false)
+                return
+            }
             // The pointer is still here and has moved on to a row with nothing more to
             // say: the card goes now. It used to be left to the deferred close below,
             // which then declined to close it because the pointer was still on the list
@@ -3990,6 +4466,8 @@ final class ClipboardPanelController {
             if demand == .unwanted, isOpen, model.previewOpen {
                 previewHideWork?.cancel()
                 previewHideWork = nil
+                previewWindowState.setShowing(false)
+                (previewPanel?.contentView as? PanelBackdrop)?.setVisible(false)
                 previewPanel?.orderOut(nil)
                 return
             }
@@ -3999,6 +4477,8 @@ final class ClipboardPanelController {
             let work = DispatchWorkItem { [weak self] in
                 self?.previewHideWork = nil
                 guard let self, self.previewDemand() != .wanted else { return }
+                self.previewWindowState.setShowing(false)
+                (self.previewPanel?.contentView as? PanelBackdrop)?.setVisible(false)
                 self.previewPanel?.orderOut(nil)
             }
             previewHideWork = work
@@ -4011,7 +4491,9 @@ final class ClipboardPanelController {
 
         guard let panel, let column = previewColumn, let record = model.previewRecord
         else { return }
+        previewWindowState.setShowing(true)
         let preview = existingPreviewPanel()
+        (preview.contentView as? PanelBackdrop)?.setVisible(true)
         preview.appearance = theme.nsAppearance
         // Re-placed on every pass, not only on the way up: the card is sized to the row
         // it describes, so it has to move and resize as the pointer walks the list.
@@ -4227,56 +4709,92 @@ final class ClipboardPanelController {
     private func beginDragExemption(incoming: Bool = false) {
         guard !dragInFlight else { return }
         dragInFlight = true
+        awaitingIncomingDrop = false
         exemptionIsIncoming = incoming
         exemptionBegan = CFAbsoluteTimeGetCurrent()
         model.clearDropCompleted()
+
+        // A global `.leftMouseUp` monitor delivers instant 0ms dismissal on ordinary
+        // click-away, while the coarse fallback poll covers AppKit drag loops whose
+        // nested event loop swallows mouse-up events as well as synthetic test pointers.
+        removeDragReleaseMonitor()
+        dragReleaseMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseUp]) {
+            [weak self] _ in
+            guard let self, self.dragInFlight, !self.awaitingIncomingDrop else { return }
+            guard !self.primaryButtonDown() else { return }
+            self.handleDragButtonReleased(incoming: incoming)
+        }
 
         // Half a minute for a drag this panel started, ten seconds for one it only
         // overheard — so a drag whose release is somehow never observed costs a bounded
         // wait rather than a panel that can no longer be dismissed.
         let deadline = Date().addingTimeInterval(incoming ? 10 : 30)
-        func poll() {
-            guard self.dragInFlight else { return }
-            guard !self.primaryButtonDown() || Date() > deadline else {
-                DispatchQueue.main.asyncAfter(
-                    deadline: .now() + Self.releasePollInterval, execute: poll
-                )
-                return
-            }
-            guard incoming, self.pointerIsOverPanels else {
-                self.endDragExemption()
-                return
-            }
-            self.awaitIncomingDrop()
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + Self.releasePollInterval, execute: poll)
+        scheduleDragReleasePoll(incoming: incoming, deadline: deadline)
     }
 
-    /// One frame. Reading whether a button is down is a global query that costs nothing,
-    /// and what is being timed by it is how long the panel takes to notice a click.
-    private static let releasePollInterval: TimeInterval = 1.0 / 60
+    /// Coarser fallback poll: 50ms for the first 300ms (covering quick synthetic clicks),
+    /// then ramping down to 150ms for longer drags instead of 60 Hz polling.
+    private func scheduleDragReleasePoll(incoming: Bool, deadline: Date) {
+        dragReleasePollWork?.cancel()
+        let elapsed = CFAbsoluteTimeGetCurrent() - exemptionBegan
+        let interval: TimeInterval = elapsed < 0.3 ? 0.05 : 0.15
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.dragInFlight, !self.awaitingIncomingDrop else { return }
+            self.dragReleasePollWork = nil
+            if !self.primaryButtonDown() || Date() > deadline {
+                self.handleDragButtonReleased(incoming: incoming)
+            } else {
+                self.scheduleDragReleasePoll(incoming: incoming, deadline: deadline)
+            }
+        }
+        dragReleasePollWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + interval, execute: work)
+    }
+
+    private func handleDragButtonReleased(incoming: Bool) {
+        removeDragReleaseMonitor()
+        dragReleasePollWork?.cancel()
+        dragReleasePollWork = nil
+        guard dragInFlight, !awaitingIncomingDrop else { return }
+        guard incoming, pointerIsOverPanels else {
+            endDragExemption()
+            return
+        }
+        awaitIncomingDrop()
+    }
 
     /// The button came up over the panel during an exemption a resign started, so
-    /// something may be on its way in.
-    ///
-    /// The button comes up before the drag session finishes concluding, and the drop it
-    /// delivers is what an incoming exemption is judged on: deciding in the same instant
-    /// the button is seen up would sometimes read "nothing arrived" for a file that was
-    /// about to. So the verdict waits for the drop — and only for as long as it takes,
-    /// which for a real one is a frame or two, up to the 0.3s it used to wait every time.
+    /// something may be on its way in. Resolves immediately when `noteDropCompleted()`
+    /// fires, or after a single 300ms timeout with zero polling.
     private func awaitIncomingDrop() {
-        let deadline = Date().addingTimeInterval(0.3)
-        func poll() {
-            guard self.dragInFlight else { return }
-            guard self.model.dropCompletedDuringExemption || Date() > deadline else {
-                DispatchQueue.main.asyncAfter(
-                    deadline: .now() + Self.releasePollInterval, execute: poll
-                )
-                return
-            }
+        guard dragInFlight else { return }
+        if model.dropCompletedDuringExemption {
+            endDragExemption()
+            return
+        }
+        awaitingIncomingDrop = true
+        incomingDropTimeoutWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.incomingDropTimeoutWork = nil
+            self.awaitingIncomingDrop = false
             self.endDragExemption()
         }
-        poll()
+        incomingDropTimeoutWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: work)
+    }
+
+    private func handleIncomingDropCompleted() {
+        guard dragInFlight, awaitingIncomingDrop else { return }
+        incomingDropTimeoutWork?.cancel()
+        incomingDropTimeoutWork = nil
+        awaitingIncomingDrop = false
+        endDragExemption()
+    }
+
+    private func removeDragReleaseMonitor() {
+        if let dragReleaseMonitor { NSEvent.removeMonitor(dragReleaseMonitor) }
+        dragReleaseMonitor = nil
     }
 
     /// Whether the pointer is on the list or on the card beside it.
@@ -4302,6 +4820,12 @@ final class ClipboardPanelController {
     private func endDragExemption() {
         guard dragInFlight else { return }
         dragInFlight = false
+        awaitingIncomingDrop = false
+        dragReleasePollWork?.cancel()
+        dragReleasePollWork = nil
+        incomingDropTimeoutWork?.cancel()
+        incomingDropTimeoutWork = nil
+        removeDragReleaseMonitor()
         let incoming = exemptionIsIncoming
         exemptionIsIncoming = false
         let delivered = model.dropCompletedDuringExemption
@@ -4393,8 +4917,7 @@ final class ClipboardPanelController {
         // therefore happen on the preview worker rather than freezing the click that
         // opens the editor; only the finished String returns to AppKit.
         ClipPreviewCache.performBackground {
-            let text = store.payloadData(for: id)
-                .flatMap(ClipPayloadCoder.decode)
+            let text = store.payload(for: id)
                 .flatMap(ClipCapture.plainTextOnly) ?? fallback
             DispatchQueue.main.async {
                 controller.value?.showEditor(text: text, id: id, restoring: app)
@@ -4612,8 +5135,8 @@ final class ClipboardPanelController {
         NSApp.deactivate()
         app?.activate(options: [])
 
-        whenKeyboardReleased { [weak self] released in
-            guard let self, let manager = self.manager else { return }
+        whenKeyboardReleased { [weak self, weak panel] released in
+            guard let self, let manager = self.manager, let panel else { return }
             // If it never let go, fall back to what always works: off screen for the
             // keystroke, and straight back afterwards.
             if !released { panel.orderOut(nil) }
@@ -4621,7 +5144,7 @@ final class ClipboardPanelController {
                 records: targets, merged: merged, plainTextOnly: plainTextOnly,
                 activating: app, transform: transform, pasteAs: pasteAs,
                 batchPolicy: batchPolicy
-            ) { [weak self] result in
+            ) { [weak self, weak panel] result in
                 guard let self else { return }
                 if result.succeeded {
                     // The panel is still up, so this is the only confirmation there is —
@@ -4710,6 +5233,8 @@ final class ClipboardPanelController {
     ) {
         presentPasteIssue(result, retry: retry, skipInvalid: skipInvalid)
         guard isOpen, let panel else { return }
+        cancelIdleTeardown()
+        for backdrop in backdrops { backdrop.setVisible(true) }
         panel.acceptsKey = true
         panel.alphaValue = 1
         panel.makeKeyAndOrderFront(nil)
@@ -4759,17 +5284,41 @@ final class ClipboardPanelController {
         Permissions.requestTrust()
         Permissions.openAccessibilitySettings()
 
-        let timer = Timer(timeInterval: 0.6, repeats: true) { [weak self] _ in
+        let startedAt = CFAbsoluteTimeGetCurrent()
+        scheduleAccessibilityPoll(startedAt: startedAt, interval: 0.6, tolerance: 0.2)
+    }
+
+    private func scheduleAccessibilityPoll(
+        startedAt: CFAbsoluteTime, interval: TimeInterval, tolerance: TimeInterval
+    ) {
+        accessibilityPollTimer?.invalidate()
+        let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
             guard let self else { return }
-            guard Permissions.accessibilityStatus() == .granted else { return }
-            self.stopAccessibilityPolling()
-            self.model.noteAccessibilityPermissionGranted()
-            guard self.isOpen, let panel = self.panel else { return }
-            panel.acceptsKey = true
-            panel.makeKeyAndOrderFront(nil)
-            panel.orderFrontRegardless()
-            DispatchQueue.main.async { [weak self] in self?.suppressResignHide = false }
+            if Permissions.accessibilityStatus() == .granted {
+                self.stopAccessibilityPolling()
+                self.model.noteAccessibilityPermissionGranted()
+                guard self.isOpen, let panel = self.panel else { return }
+                panel.acceptsKey = true
+                panel.makeKeyAndOrderFront(nil)
+                panel.orderFrontRegardless()
+                DispatchQueue.main.async { [weak self] in self?.suppressResignHide = false }
+                return
+            }
+            let elapsed = CFAbsoluteTimeGetCurrent() - startedAt
+            if elapsed >= 300 {
+                // Hard 5-minute ceiling so the poller can never spin forever.
+                self.stopAccessibilityPolling()
+                self.suppressResignHide = false
+                return
+            }
+            if interval < 2.0, elapsed >= 30 {
+                // Back off after 30s once the immediate post-click grant window passes.
+                self.scheduleAccessibilityPoll(
+                    startedAt: startedAt, interval: 2.0, tolerance: 0.5
+                )
+            }
         }
+        timer.tolerance = tolerance
         accessibilityPollTimer = timer
         RunLoop.main.add(timer, forMode: .common)
     }
@@ -4979,15 +5528,19 @@ final class ClipboardPanelController {
 
     private func keyInput(for event: NSEvent) -> ClipPanelKeyInput {
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        let command = flags.contains(.command)
+        let queryIsEmpty = model.query.isEmpty
+        let keyCode = event.keyCode
+        let needsGridCheck = queryIsEmpty && (keyCode == 123 || keyCode == 124)
         return ClipPanelKeyInput(
-            keyCode: event.keyCode,
-            command: flags.contains(.command),
+            keyCode: keyCode,
+            command: command,
             shift: flags.contains(.shift),
             option: flags.contains(.option),
-            digit: event.charactersIgnoringModifiers.flatMap(Int.init),
+            digit: command ? event.charactersIgnoringModifiers.flatMap(Int.init) : nil,
             composing: isComposing,
-            queryIsEmpty: model.query.isEmpty,
-            selectionInGrid: model.gridContainsSelection()
+            queryIsEmpty: queryIsEmpty,
+            selectionInGrid: needsGridCheck ? model.gridContainsSelection() : false
         )
     }
 

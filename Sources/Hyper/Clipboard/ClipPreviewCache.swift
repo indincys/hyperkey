@@ -11,6 +11,7 @@ struct ClipPreviewStoreAccess: @unchecked Sendable {
     init(store: ClipStore) { self.store = store }
 
     func payloadData(for id: UUID) -> Data? { store.payloadData(for: id) }
+    func payload(for id: UUID) -> ClipPayload? { store.payload(for: id) }
     func thumbnailData(for record: ClipRecord) -> Data? { store.thumbnailData(for: record) }
 }
 
@@ -185,10 +186,16 @@ final class ClipPreviewRequestToken {
     private let lock = NSLock()
     private let state: ClipPreviewCancellationState
     private var cancellation: (() -> Void)?
+    /// The cache's eviction generation when this request was issued, so a delayed
+    /// memory-pressure callback on the main thread never cancels a fresher request.
+    let generation: UInt64
 
     fileprivate init(
-        state: ClipPreviewCancellationState, cancellation: @escaping () -> Void
+        generation: UInt64,
+        state: ClipPreviewCancellationState,
+        cancellation: @escaping () -> Void
     ) {
+        self.generation = generation
         self.state = state
         self.cancellation = cancellation
     }
@@ -276,6 +283,7 @@ final class ClipPreviewCache: @unchecked Sendable {
     private struct InFlight {
         let jobID: UUID
         let operation: Operation
+        let timeoutWorkItem: DispatchWorkItem
         var subscribers: [UUID: Completion]
     }
 
@@ -288,8 +296,15 @@ final class ClipPreviewCache: @unchecked Sendable {
     private var tail: Entry?
     private var currentCost = 0
     private var inFlight: [ClipPreviewIdentity: InFlight] = [:]
+    private let generationLock = NSLock()
+    private var evictionGeneration: UInt64 = 0
     private var memoryPressureSource: DispatchSourceMemoryPressure?
     private var purgeHandler: (() -> Void)?
+    private var evictionHandler: ((Set<ClipPreviewIdentity>?, UInt64) -> Void)?
+
+    var currentEvictionGeneration: UInt64 {
+        generationLock.withLock { evictionGeneration }
+    }
 
     init(configuration: Configuration = Configuration(), loader: @escaping Loader) {
         self.configuration = configuration
@@ -305,23 +320,46 @@ final class ClipPreviewCache: @unchecked Sendable {
         )
         pressure.setEventHandler { [weak self, weak pressure] in
             guard let self, let pressure else { return }
-            self.cancelAllInFlight()
-            if pressure.data.contains(.critical) {
-                self.removeAllEntries()
-            } else {
-                self.trim(
-                    maxCost: max(1, self.configuration.maxCost / 4),
-                    maxCount: max(1, self.configuration.maxCount / 4)
-                )
-            }
-            self.notifyPurge()
+            self.handleMemoryPressure(critical: pressure.data.contains(.critical))
         }
         pressure.resume()
         memoryPressureSource = pressure
     }
 
+    /// Deterministic seam for tests to exercise the exact warning/critical memory
+    /// pressure pipeline without relying on OS-level pressure notifications.
+    func simulateMemoryPressure(critical: Bool) {
+        stateQueue.async { [weak self] in
+            self?.handleMemoryPressure(critical: critical)
+        }
+    }
+
+    private func handleMemoryPressure(critical: Bool) {
+        cancelAllInFlight()
+        let retained: Set<ClipPreviewIdentity>?
+        if critical {
+            removeAllEntries()
+            Self.clearFileTypeIconCache()
+            retained = nil
+        } else {
+            trim(
+                maxCost: max(1, configuration.maxCost / 4),
+                maxCount: max(1, configuration.maxCount / 4)
+            )
+            retained = Set(entries.keys)
+        }
+        let generation = generationLock.withLock { () -> UInt64 in
+            evictionGeneration &+= 1
+            return evictionGeneration
+        }
+        notifyPurge(retained: retained, generation: generation)
+    }
+
     deinit {
         memoryPressureSource?.cancel()
+        for job in inFlight.values {
+            job.timeoutWorkItem.cancel()
+        }
         workers.cancelAllOperations()
     }
 
@@ -331,6 +369,7 @@ final class ClipPreviewCache: @unchecked Sendable {
     ) -> ClipPreviewRequestToken {
         let subscriberID = UUID()
         let key = request.identity
+        let requestGeneration = generationLock.withLock { evictionGeneration }
         let cancellationState = ClipPreviewCancellationState()
         let guardedCompletion: Completion = { [weak cancellationState] result in
             guard cancellationState?.isCancelled == false else { return }
@@ -342,6 +381,7 @@ final class ClipPreviewCache: @unchecked Sendable {
             )
         }
         return ClipPreviewRequestToken(
+            generation: requestGeneration,
             state: cancellationState,
             cancellation: { [weak self] in
                 self?.stateQueue.async { self?.cancel(key: key, subscriberID: subscriberID) }
@@ -377,6 +417,14 @@ final class ClipPreviewCache: @unchecked Sendable {
         stateQueue.async { [weak self] in self?.purgeHandler = handler }
     }
 
+    /// Notifies the panel which identities survived a memory-pressure trim (`nil` on a
+    /// critical full purge) along with the monotonic eviction generation so partial
+    /// warnings only drop entries evicted *before* that event and never cancel fresher
+    /// requests started afterwards.
+    func setEvictionHandler(_ handler: @escaping (Set<ClipPreviewIdentity>?, UInt64) -> Void) {
+        stateQueue.async { [weak self] in self?.evictionHandler = handler }
+    }
+
     private func startOrJoin(
         _ request: ClipPreviewRequest,
         subscriberID: UUID,
@@ -407,13 +455,19 @@ final class ClipPreviewCache: @unchecked Sendable {
                 self?.finish(key: key, jobID: jobID, loaded: loaded)
             }
         }
-        inFlight[key] = InFlight(
-            jobID: jobID, operation: operation, subscribers: [subscriberID: completion]
-        )
-        workers.addOperation(operation)
-        stateQueue.asyncAfter(deadline: .now() + configuration.loadTimeout) { [weak self] in
+        let timeoutWorkItem = DispatchWorkItem { [weak self] in
             self?.timeOut(key: key, jobID: jobID)
         }
+        inFlight[key] = InFlight(
+            jobID: jobID,
+            operation: operation,
+            timeoutWorkItem: timeoutWorkItem,
+            subscribers: [subscriberID: completion]
+        )
+        workers.addOperation(operation)
+        stateQueue.asyncAfter(
+            deadline: .now() + configuration.loadTimeout, execute: timeoutWorkItem
+        )
     }
 
     private func cancel(key: ClipPreviewIdentity, subscriberID: UUID) {
@@ -423,6 +477,7 @@ final class ClipPreviewCache: @unchecked Sendable {
             inFlight[key] = job
             return
         }
+        job.timeoutWorkItem.cancel()
         job.operation.cancel()
         inFlight.removeValue(forKey: key)
     }
@@ -431,6 +486,7 @@ final class ClipPreviewCache: @unchecked Sendable {
         key: ClipPreviewIdentity, jobID: UUID, loaded: ClipPreviewLoaderResult
     ) {
         guard let job = inFlight[key], job.jobID == jobID else { return }
+        job.timeoutWorkItem.cancel()
         inFlight.removeValue(forKey: key)
         let result: ClipPreviewResult
         switch loaded {
@@ -462,6 +518,7 @@ final class ClipPreviewCache: @unchecked Sendable {
 
     private func timeOut(key: ClipPreviewIdentity, jobID: UUID) {
         guard let job = inFlight[key], job.jobID == jobID else { return }
+        job.timeoutWorkItem.cancel()
         inFlight.removeValue(forKey: key)
         job.operation.cancel()
         let result = ClipPreviewResult.unavailable(ClipPreviewFailure.timedOut)
@@ -538,13 +595,21 @@ final class ClipPreviewCache: @unchecked Sendable {
     }
 
     private func cancelAllInFlight() {
-        for job in inFlight.values { job.operation.cancel() }
+        for job in inFlight.values {
+            job.timeoutWorkItem.cancel()
+            job.operation.cancel()
+        }
         inFlight.removeAll()
     }
 
-    private func notifyPurge() {
-        guard let purgeHandler else { return }
-        DispatchQueue.main.async(execute: purgeHandler)
+    private func notifyPurge(retained: Set<ClipPreviewIdentity>?, generation: UInt64) {
+        let legacy = purgeHandler
+        let eviction = evictionHandler
+        guard legacy != nil || eviction != nil else { return }
+        DispatchQueue.main.async {
+            legacy?()
+            eviction?(retained, generation)
+        }
     }
 }
 
@@ -595,9 +660,9 @@ extension ClipPreviewCache {
                         cost: decoded.cost
                     )
                 case .files:
-                    guard let data = access.payloadData(for: record.id),
-                          let payload = ClipPayloadCoder.decode(data)
-                    else { return .failure(.missing) }
+                    guard let payload = access.payload(for: record.id) else {
+                        return .failure(.missing)
+                    }
                     let urls = ClipCapture.fileURLs(from: payload)
                     guard !urls.isEmpty else { return .failure(.unsupported) }
                     return loadFiles(urls)
@@ -621,9 +686,7 @@ extension ClipPreviewCache {
     private static func fullSizeImage(
         for record: ClipRecord, access: ClipPreviewStoreAccess, maxPixelSize: Int
     ) -> ClipPreviewLoaderResult? {
-        guard let data = access.payloadData(for: record.id),
-              let payload = ClipPayloadCoder.decode(data)
-        else { return nil }
+        guard let payload = access.payload(for: record.id) else { return nil }
         let candidates = [
             NSPasteboard.PasteboardType.png.rawValue,
             NSPasteboard.PasteboardType.tiff.rawValue,
@@ -643,10 +706,108 @@ extension ClipPreviewCache {
         )
     }
 
+    /// One shared rasterised 44×44px (22pt @2x) `CGImage`-backed icon per `UTType`,
+    /// deduplicated across every file row instead of copying 1024px `.icns` trees per
+    /// entry.
+    private static let fileTypeIconLock = NSLock()
+    private static var fileTypeIcons: [UTType: NSImage] = [:]
+    private static let fileTypeIconPixels = 44
+    private static let fileTypeIconPoints: CGFloat = 22
+    private static let fileTypeIconCost = fileTypeIconPixels * fileTypeIconPixels * 4
+
+    private static func clearFileTypeIconCache() {
+        fileTypeIconLock.lock()
+        fileTypeIcons.removeAll(keepingCapacity: false)
+        fileTypeIconLock.unlock()
+    }
+
+    private static func cachedFileTypeIcon(for type: UTType) -> NSImage {
+        fileTypeIconLock.lock()
+        if let hit = fileTypeIcons[type] {
+            fileTypeIconLock.unlock()
+            return hit
+        }
+        fileTypeIconLock.unlock()
+
+        let rasterized = rasterizeTypeIcon(NSWorkspace.shared.icon(for: type))
+
+        fileTypeIconLock.lock()
+        if let existing = fileTypeIcons[type] {
+            fileTypeIconLock.unlock()
+            return existing
+        }
+        if fileTypeIcons.count >= 256 { fileTypeIcons.removeAll(keepingCapacity: true) }
+        fileTypeIcons[type] = rasterized
+        fileTypeIconLock.unlock()
+        return rasterized
+    }
+
+    private static func rasterizeTypeIcon(_ source: NSImage) -> NSImage {
+        let pixels = fileTypeIconPixels
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGImageAlphaInfo.premultipliedFirst.rawValue
+            | CGBitmapInfo.byteOrder32Little.rawValue
+        guard let context = CGContext(
+            data: nil,
+            width: pixels,
+            height: pixels,
+            bitsPerComponent: 8,
+            bytesPerRow: pixels * 4,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo
+        ) else {
+            let fallback = NSImage(
+                size: NSSize(width: fileTypeIconPoints, height: fileTypeIconPoints)
+            )
+            return fallback
+        }
+        context.interpolationQuality = .high
+        let canvas = CGFloat(pixels)
+        var proposed = NSRect(x: 0, y: 0, width: pixels, height: pixels)
+        if let cgImage = source.cgImage(forProposedRect: &proposed, context: nil, hints: nil) {
+            let srcW = CGFloat(cgImage.width)
+            let srcH = CGFloat(cgImage.height)
+            let drawRect: CGRect
+            if srcW > 0, srcH > 0 {
+                let scale = min(canvas / srcW, canvas / srcH)
+                let width = srcW * scale
+                let height = srcH * scale
+                drawRect = CGRect(
+                    x: (canvas - width) / 2,
+                    y: (canvas - height) / 2,
+                    width: width,
+                    height: height
+                )
+            } else {
+                drawRect = CGRect(x: 0, y: 0, width: canvas, height: canvas)
+            }
+            context.draw(cgImage, in: drawRect)
+        } else {
+            let graphicsContext = NSGraphicsContext(cgContext: context, flipped: false)
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = graphicsContext
+            source.draw(
+                in: NSRect(x: 0, y: 0, width: canvas, height: canvas),
+                from: .zero,
+                operation: .copy,
+                fraction: 1.0
+            )
+            NSGraphicsContext.restoreGraphicsState()
+        }
+        guard let cgImage = context.makeImage() else {
+            return NSImage(size: NSSize(width: fileTypeIconPoints, height: fileTypeIconPoints))
+        }
+        return NSImage(
+            cgImage: cgImage,
+            size: NSSize(width: fileTypeIconPoints, height: fileTypeIconPoints)
+        )
+    }
+
     private static func loadFiles(_ urls: [URL]) -> ClipPreviewLoaderResult {
         let limited = Array(urls.prefix(maximumFileRows))
         var rows: [ClipFilePreviewEntry] = []
         rows.reserveCapacity(limited.count)
+        var seenTypes: Set<UTType> = []
         var cost = 0
 
         for (index, url) in limited.enumerated() {
@@ -658,10 +819,11 @@ extension ClipPreviewCache {
             // only, so network homes, CloudStorage, FileProvider and missing paths all
             // reach the same prompt placeholder without touching their filesystem.
             let type = UTType(filenameExtension: url.pathExtension) ?? .item
-            let icon = (NSWorkspace.shared.icon(for: type).copy() as? NSImage)
-                ?? NSImage(size: NSSize(width: 32, height: 32))
-            icon.size = NSSize(width: 32, height: 32)
-            cost += 32 * 32 * 4
+            let icon = cachedFileTypeIcon(for: type)
+            if seenTypes.insert(type).inserted {
+                cost += fileTypeIconCost
+            }
+            cost += 256
             rows.append(ClipFilePreviewEntry(
                 id: index,
                 name: url.lastPathComponent,
@@ -695,7 +857,10 @@ extension ClipPreviewCache {
     static func decodedThumbnail(
         _ data: Data, maxPixelSize: Int
     ) -> (image: NSImage, cost: Int)? {
-        guard let imageSource = CGImageSourceCreateWithData(data as CFData, nil) else {
+        let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        guard let imageSource = CGImageSourceCreateWithData(
+            data as CFData, sourceOptions as CFDictionary
+        ) else {
             return nil
         }
         let options: [CFString: Any] = [
